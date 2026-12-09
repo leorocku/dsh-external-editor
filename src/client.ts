@@ -1,31 +1,55 @@
-window.__ModuleLoader__.load({ id: 'dsh-external-editor', factory(require) {
-  const R = require('react'), h = R.createElement
+(window as import('@deepseek-ai/dsh-client-modules/client').DshWindow).__ModuleLoader__!.load({ id: 'dsh-external-editor', factory(require) {
+  const R = require('react') as typeof import('react'), h = R.createElement
   const key = 'dsh-external-editor', input = '[data-composer-input]', root = '[data-conversation-session]'
-  const selectDraft = state => state.draft
-  const blocked = msg => { throw new Error(msg) }
+  type Receipt = import('./protocol.js').EditorReceipt
+  // Host and client augment the same Cordis context with different sessions services.
+  type Context = Pick<import('@deepseek-ai/cordis').Context, 'slots' | 'shortcuts' | 'uiSession' | 'effect'> & {
+    sessions: import('@deepseek-ai/dsh-api-session-controller/client').ISessions
+  }
+  type Store = import('@deepseek-ai/dsh-client-ui-conversation/client').ConversationStoreState
+  type ButtonProps = Pick<import('@deepseek-ai/dsh-client-ui-slots').PropsRuntime<'conversation.input.right'>, 'useInput' | 'inputActions' | 'sessionId'> & {
+    useStore?: import('@deepseek-ai/dsh-client-store').SnapshotSelectorHook<Store>
+  }
+  type Actions = ButtonProps['inputActions']
+  interface Row {
+    s: string; listeners: Set<() => void>; version: number; checked: boolean; row: Receipt | null
+    busy?: boolean; note?: string; tried?: boolean; confirmed?: boolean; unlock?: () => void; timer?: ReturnType<typeof setInterval>
+    origin?: { ref: import('@deepseek-ai/dsh-api-session-controller/client').SessionReference; id: string; actions: Actions }
+  }
+  interface Mount {
+    s: ButtonProps['sessionId']; row: Row; actions: Actions; source: ReturnType<Context['uiSession']['bindingSource']>; button: HTMLButtonElement | null
+    draft?: Store['draft']; hasStore?: boolean; renderRev?: number
+  }
+  const selectDraft = (state: Store) => state.draft
+  function blocked(msg: string): never { throw new Error(msg) }
+  function record(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === 'object' }
+  function receipt(value: unknown, sessionId: string): value is Receipt {
+    return record(value) && value.sessionId === sessionId && typeof value.id === 'string' && typeof value.base === 'string'
+      && Number.isSafeInteger(value.revision) && (value.state === 'editing' || (value.state === 'ready' && typeof value.text === 'string')
+        || (value.state === 'error' && typeof value.error === 'string'))
+  }
   const reserved = /[\uE100-\uE11D\uFFFC]/u
-  async function request(op, sessionId, fields = {}) {
+  async function request(op: 'open' | 'ack' | 'status', sessionId: string, fields: { id: string; base?: string; revision?: number } | undefined = undefined): Promise<Receipt | null> {
     const res = await fetch('/api/external-editor', { method: 'POST', credentials: 'same-origin', cache: 'no-store',
       headers: { 'Content-Type': 'application/json', 'X-DSH-External-Editor': window.location.protocol === 'dsh-app:' && window.location.host === 'app' ? 'desktop' : '1' }, body: JSON.stringify({ op, sessionId, ...fields }) })
-    const data = await res.json()
-    if (!res.ok) blocked(data?.error || `外部编辑请求失败 (${res.status})`)
-    if (data !== null && (data?.sessionId !== sessionId || typeof data.id !== 'string' || typeof data.base !== 'string'
-      || !Number.isSafeInteger(data.revision) || !['editing', 'ready', 'error'].includes(data.state)
-      || (data.state === 'ready' && typeof data.text !== 'string'))) blocked('外部编辑器返回了无效回执。')
+    const data: unknown = await res.json()
+    if (!res.ok) blocked(record(data) && typeof data.error === 'string' && data.error || `外部编辑请求失败 (${res.status})`)
+    if (data !== null && !receipt(data, sessionId)) blocked('外部编辑器返回了无效回执。')
     return data
   }
-  return { inject: ['slots', 'shortcuts', 'sessions', 'uiSession'], apply(ctx) {
-    const rows = new Map(), mounts = new Set()
+  return { inject: ['slots', 'shortcuts', 'sessions', 'uiSession'], apply(ctx: Context) {
+    const rows = new Map<string, Row>(), mounts = new Set<Mount>()
     let closed = false
-    function get(s) {
-      if (!rows.has(s)) rows.set(s, { s, listeners: new Set(), version: 0, checked: false })
-      return rows.get(s)
+    function get(s: string): Row {
+      let r = rows.get(s)
+      if (!r) { r = { s, listeners: new Set(), version: 0, checked: false, row: null }; rows.set(s, r) }
+      return r
     }
-    function emit(r) { r.version++; for (const fn of r.listeners) fn() }
-    function forgetOrigin(r) { r.origin?.ref.release(); r.origin = undefined }
-    function observe(r) { R.useSyncExternalStore(R.useCallback(fn => { r.listeners.add(fn); return () => r.listeners.delete(fn) }, [r]), () => r.version) }
-    function overlay({ matched: s }) { const r = get(s); observe(r); return h('div', { role: 'status', style: { padding: 12 } }, `外部编辑中。请只编辑草稿，完成后直接关闭整扇 CudaText 窗口，无需保存。${r.note || ''}`) }
-    function lock(r, on) {
+    function emit(r: Row) { r.version++; for (const fn of r.listeners) fn() }
+    function forgetOrigin(r: Row) { r.origin?.ref.release(); r.origin = undefined }
+    function observe(r: Row) { R.useSyncExternalStore(R.useCallback((fn: () => void) => { r.listeners.add(fn); return () => r.listeners.delete(fn) }, [r]), () => r.version) }
+    function overlay({ matched: s }: { matched: string }) { const r = get(s); observe(r); return h('div', { role: 'status', style: { padding: 12 } }, `外部编辑中。请只编辑草稿，完成后直接关闭整扇 CudaText 窗口，无需保存。${r.note || ''}`) }
+    function lock(r: Row, on: boolean) {
       if (on && !r.unlock) {
         const origin = r.s
         r.unlock = ctx.slots.register({ name: 'conversation.composer', priority: 1000,
@@ -33,37 +57,38 @@ window.__ModuleLoader__.load({ id: 'dsh-external-editor', factory(require) {
       }
       if (!on && r.unlock) { r.unlock(); r.unlock = undefined }
     }
-    function receive(r, row) {
+    function receive(r: Row, row: Receipt | null) {
       if (closed) return
       if (row?.id !== r.origin?.id) forgetOrigin(r)
       if (r.row?.id !== row?.id) { r.tried = false; r.confirmed = false }
       r.row = row; r.checked = true; r.note = ''; lock(r, row?.state === 'editing'); watch(r, row?.state === 'editing'); emit(r)
     }
-    function watch(r, on) {
+    function watch(r: Row, on: boolean) {
       if (on && !r.timer) r.timer = setInterval(() => { void poll(r) }, 1200)
       if (!on && r.timer) { clearInterval(r.timer); r.timer = undefined }
     }
-    function report(r, err) { if (!closed) { r.note = String(err?.message || err); emit(r) } }
+    function report(r: Row, err: unknown) { if (!closed) { r.note = String(record(err) && err.message || err); emit(r) } }
     // Serialize all requests for a session. A lost open/ack response is reconciled by status, never by a second write.
-    async function poll(r) {
+    async function poll(r: Row) {
       if (closed || r.busy) return
       r.busy = true
       try { receive(r, await request('status', r.s)) }
       catch (e) { report(r, e) } finally { r.busy = false; if (!closed) emit(r) }
     }
-    function snap(m) {
-      const face = m.source.getSnapshot(), state = face.hooks.input?.getSnapshot(), node = m.button?.closest('[data-composer-seat]')?.querySelector(input)
-      if (!node || !m.button.isConnected || m.button.closest(root)?.getAttribute('data-conversation-session') !== m.s
+    function snap(m: Mount) {
+      const face = m.source.getSnapshot(), state: unknown = face.hooks.input?.getSnapshot(), node = m.button?.closest('[data-composer-seat]')?.querySelector<HTMLElement>(input)
+      if (!node || !m.button?.isConnected || m.button.closest(root)?.getAttribute('data-conversation-session') !== m.s
         || face.key !== m.s || face.props.inputActions !== m.actions || !node.isContentEditable || !node.getClientRects().length
-        || !state || m.actions.captureInsertion().draftRev !== state.draftRev) blocked('原对话输入框当前不可编辑。')
+        || !record(state) || typeof state.draft !== 'string' || typeof state.draftRev !== 'number' || m.actions.captureInsertion().draftRev !== state.draftRev) blocked('原对话输入框当前不可编辑。')
       const d = m.draft
-      if (state.phase !== 'plain' || state.claim || state.attachmentIds.length || state.occurrences.length || node.querySelector('[data-composer-quote]')) blocked('含附件、引用卡或命令的草稿不能交给纯文本编辑器；原稿未改动。')
+      if (state.phase !== 'plain' || state.claim || !Array.isArray(state.attachmentIds) || state.attachmentIds.length || !Array.isArray(state.occurrences) || state.occurrences.length || node.querySelector('[data-composer-quote]')) blocked('含附件、引用卡或命令的草稿不能交给纯文本编辑器；原稿未改动。')
       if (!m.hasStore || (typeof d !== 'string' && (!d || !Array.isArray(d.references)))) blocked('此版本未公开可识别的语义草稿，无法安全区分引用卡与普通文本。')
       if (typeof d !== 'string' && (d.command || d.quotes?.length || d.references.length)) blocked('原稿含结构化内容，不能无损导出。')
       if ((typeof d === 'string' ? d : d.text) !== state.draft || m.renderRev !== state.draftRev) blocked('草稿仍在同步，请稍后再试。')
-      return state
+      return { draft: state.draft, draftRev: state.draftRev }
     }
-    async function open(m) {
+    async function open(m: Mount | null) {
+      if (!m) return
       const r = m.row
       if (r.busy || !r.checked || r.row) return
       try {
@@ -79,7 +104,7 @@ window.__ModuleLoader__.load({ id: 'dsh-external-editor', factory(require) {
         } finally { r.busy = false; if (!closed) emit(r) }
       } catch (e) { report(r, e) }
     }
-    async function ack(r) {
+    async function ack(r: Row) {
       if (closed || r.busy || !r.row) return
       const id = r.row.id; r.busy = true; r.confirmed = true
       try { receive(r, await request('ack', r.s, { id })) }
@@ -88,36 +113,37 @@ window.__ModuleLoader__.load({ id: 'dsh-external-editor', factory(require) {
         if (r.row?.id === id) report(r, e)
       } finally { r.busy = false; if (!closed) emit(r) }
     }
-    function applyResult(m, manual) {
+    function applyResult(m: Mount | null, manual: boolean) {
+      if (!m) return
       const r = m.row, row = r.row
       if (!row || row.state !== 'ready' || r.busy || r.confirmed || (!manual && r.tried)) return
-      if (!manual && (!r.origin || r.origin.actions !== m.actions)) return
+      if (!manual && r.origin?.actions !== m.actions) return
       try {
         const state = snap(m)
-        if (!manual && (r.origin.id !== row.id || state.draft !== row.base || state.draftRev !== row.revision)) blocked('原草稿已经变化。')
+        if (!manual && (r.origin?.id !== row.id || state.draft !== row.base || state.draftRev !== row.revision)) blocked('原草稿已经变化。')
         if (reserved.test(row.text)) blocked('外部结果含输入框会移除的保留字符；请复制结果另存。')
         r.tried = true
         if (state.draft !== row.text && !m.actions.insertText(row.text, { start: 0, end: state.draft.length, draftRev: state.draftRev })) blocked('回填时原草稿已改变。')
-        const next = m.source.getSnapshot().hooks.input.getSnapshot()
-        if (next.draft !== row.text) blocked('无法确认输入框已完整回填；保留外部结果。')
+        const next: unknown = m.source.getSnapshot().hooks.input?.getSnapshot()
+        if (!record(next) || next.draft !== row.text) blocked('无法确认输入框已完整回填；保留外部结果。')
         m.actions.persistDraft()
         void ack(r)
       } catch (e) { r.tried = true; report(r, e) }
     }
-    function Button(props) {
-      const { sessionId: s, inputActions: actions } = props, r = get(s), button = R.useRef(null), mount = R.useRef(null)
+    function Button(props: ButtonProps) {
+      const { sessionId: s, inputActions: actions } = props, r = get(s), button = R.useRef<HTMLButtonElement>(null), mount = R.useRef<Mount | null>(null)
       const semantic = props.useStore?.(selectDraft), state = props.useInput(v => v)
       observe(r)
       R.useLayoutEffect(() => {
         const ref = ctx.sessions.retain(s, { source: key }); void ref.ready.catch(() => {})
-        const m = { s, actions, source: ctx.uiSession.bindingSource(ref), button: button.current, row: r }
+        const m: Mount = { s, actions, source: ctx.uiSession.bindingSource(ref), button: button.current, row: r }
         mount.current = m; mounts.add(m)
         return () => { mounts.delete(m); mount.current = null; ref.release() }
       }, [s, actions])
-      R.useLayoutEffect(() => { Object.assign(mount.current, { draft: semantic, hasStore: !!props.useStore, renderRev: state?.draftRev }) })
+      R.useLayoutEffect(() => { if (mount.current) Object.assign(mount.current, { draft: semantic, hasStore: !!props.useStore, renderRev: state?.draftRev }) })
       R.useEffect(() => { void poll(r) }, [r])
       R.useEffect(() => { if (mount.current) applyResult(mount.current, false) }, [r, r.version, actions, semantic, state])
-      const b = (label, run) => h('button', { type: 'button', onClick: run }, label)
+      const b = (label: string, run: () => void) => h('button', { type: 'button', onClick: run }, label)
       const row = r.row, ready = row?.state === 'ready', error = row?.state === 'error'
       return h('div', { style: { position: 'relative' } }, h('button', { type: 'button', ref: button, title: '在外部编辑器中编辑草稿 (Ctrl+G)', 'aria-label': '外部编辑草稿',
         disabled: !r.checked || !!row || r.busy, onClick: () => open(mount.current) }, '外部编辑'),
@@ -129,12 +155,12 @@ window.__ModuleLoader__.load({ id: 'dsh-external-editor', factory(require) {
           !row && b(r.checked ? '关闭提示' : '重新连接', () => { if (r.checked) { r.note = ''; emit(r) } else void poll(r) })))
     }
     ctx.slots.inject('conversation.input.right', () => {
-      const store = ctx.slots.entries('conversation.session').find(e => e.store?.spec?.persist === 'dsh.conversation')?.store
+      const store = ctx.slots.entries('conversation.session').find(e => e.store && 'spec' in e.store && e.store.spec?.persist === 'dsh.conversation')?.store
       return ctx.slots.register({ name: 'conversation.input.right', id: key, ...(store ? { store } : {}) }, Button)
     })
-    ctx.effect(() => ctx.shortcuts.register({ id: 'externalEditor.open', label: () => '外部编辑草稿', aliases: [], defaults: { 'desktop:windows': { code: 'KeyG', modifiers: ['primary'] } }, regions: ['editable'], modals: [],
+    ctx.effect(() => ctx.shortcuts.register({ id: 'externalEditor.open' as import('@deepseek-ai/dsh-client-shortcuts/client').ShortcutCommandId, label: () => '外部编辑草稿', aliases: [], defaults: { 'desktop:windows': { code: 'KeyG', modifiers: ['primary'] } }, regions: ['editable'], modals: [],
       resolve({ target, modal }) {
-        const field = target?.closest(input)
+        const field = target?.closest<HTMLElement>(input)
         if (!field || modal || !field.contains(document.activeElement)) return { status: 'pass' }
         const m = [...mounts].find(m => m.button?.closest(root) === field.closest(root))
         if (!m) return { status: 'pass' }
