@@ -20,8 +20,22 @@
 
 只处理不超过 1 MiB 的 Unicode 纯文本。手打的 `@路径` 是普通文字；附件或引用卡不会被展开、删除或发送。默认查找 `%USERPROFILE%\Programs\cudatext\cudatext.exe`，也可将 DSH 插件的 `executable` 设为受信任 CudaText 的本机绝对路径，不附命令行参数。仅支持本机 Desktop 回环连接。
 
-## 验证
+## 开发记录
 
-运行 `node editor.test.mjs` 和 `node client.test.mjs` 做离线检查。桌面实测应至少覆盖：不保存直接关窗、保存后再改并关窗、删空后关窗，以及两个会话逆序关窗。每次都检查原输入框全文及消息数；进程退出码或模拟测试并不能代替这一步。
+[0.2.2 实现补录（#1）](https://github.com/leorocku/dsh-external-editor/issues/1) 记录已实现并经离线测试的范围。两条架构决策分别说明[为什么要关闭整扇窗口](docs/adr/0001-native-window-receipt.md)，以及[为什么关窗后有时仍需手动确认回填](docs/adr/0002-confirm-origin-before-refill.md)。
+
+## 构建与验证
+
+从源码开发（Node.js 22 或更新版本）：
+
+```sh
+npm ci
+npm test        # 先编译，再对生成的 JS 执行 Host 和客户端离线测试
+npm pack        # 重新编译并生成 Desktop 可安装的 TGZ
+```
+
+生产源码在 `src/`。从源码目录直接加载插件或运行 `native-acceptance.py` 前，先执行 `npm run build`；根目录的三个 JS 是生成物，不提交。仅检查类型用 `npm run typecheck`。安装 TGZ 不需要 TypeScript。
+
+发布前需在干净目录安装刚打出的 TGZ，验证包根 Host 入口可导入、`./client` 可在模拟加载器中注册。桌面实测应至少覆盖：不保存直接关窗、保存后再改并关窗、删空后关窗，以及两个会话逆序关窗。每次都检查原输入框全文及消息数；进程退出码或模拟测试并不能代替这一步。
 
 源码依据：[原生会话读写](https://github.com/Alexey-T/CudaText/blob/1.237.3.0/app/formmain_loadsave.inc)、[整窗关闭处理](https://github.com/Alexey-T/CudaText/blob/1.237.3.0/app/formmain.pas#L3681-L3715)。
