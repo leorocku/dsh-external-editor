@@ -1,0 +1,21 @@
+# 本机开发环境、依赖和工具缓存
+node_modules/
+/.local/
+/.pack-cache/
+/.dsh-ops/
+*.log
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+
+# 插件安装包，以及已撤回的独立 CudaText 桥接插件
+/dsh-external-editor-*.tgz
+/cuda_dsh_bridge.zip
+/cuda/
+
+# 桌面验收生成的临时目录，含草稿与编辑器会话
+/native-clean-*/
+/native-dirty-*/
+/native-cleared-*/

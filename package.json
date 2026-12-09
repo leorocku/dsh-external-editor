@@ -1,0 +1,12 @@
+{
+  "name": "dsh-external-editor",
+  "version": "0.2.2",
+  "description": "Windows Desktop 外部草稿编辑：关闭 CudaText 后把未保存的全文放回原会话。",
+  "type": "module",
+  "exports": { ".": "./index.js", "./client": "./client.js", "./package.json": "./package.json" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" }, "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-runtime"] } },
+  "dependencies": { "@deepseek-ai/schemastery": "3.19.0" },
+  "engines": { "node": ">=22" },
+  "files": ["index.js", "editor.js", "client.js", "cordis.patch.yml", "README.md"],
+  "scripts": { "test": "node editor.test.mjs && node client.test.mjs" }
+}

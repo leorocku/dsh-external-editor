@@ -1,0 +1,158 @@
+import { spawn } from 'node:child_process'
+import { access, lstat, mkdir, mkdtemp, open, realpath, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, isAbsolute, join } from 'node:path'
+
+const LIMIT = 1024 * 1024
+const uuid = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i
+const bad = message => { throw new Error(message) }
+
+const SESSION = 'default.cuda-session'
+const sameFile = (a, b) => ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every(k => a[k] === b[k])
+const decode = (bytes, ignoreBOM = true) => new TextDecoder('utf-8', { fatal: true, ignoreBOM }).decode(bytes)
+
+async function privateFile(path) {
+  const info = await lstat(path, { bigint: true })
+  if (!info.isFile() || info.nlink !== 1n || await realpath(path) !== path) bad('草稿目录内的文件不是独立的普通文件。')
+  return info
+}
+
+async function boundedFile(path, limit) {
+  const before = await privateFile(path)
+  if (before.size > limit) bad('草稿或退出记录超过大小限制。')
+  const file = await open(path, 'r')
+  try {
+    if (!sameFile(before, await file.stat({ bigint: true }))) bad('读取前草稿目录中的文件已更改。')
+    // Never allocate/read beyond the limit, even if the file grows after stat().
+    const bytes = Buffer.alloc(Number(before.size) + 1)
+    let n = 0
+    while (n < bytes.length) {
+      const { bytesRead } = await file.read(bytes, n, bytes.length - n, n)
+      if (!bytesRead) break
+      n += bytesRead
+    }
+    if (n !== Number(before.size) || !sameFile(before, await file.stat({ bigint: true }))) bad('读取时草稿目录中的文件已更改。')
+    return { bytes: bytes.subarray(0, n), info: before }
+  } finally { await file.close() }
+}
+
+export async function readCudaDraft(settings, draft, owned = new Map()) {
+  const history = await boundedFile(join(settings, 'history.json'), LIMIT)
+  if (JSON.parse(decode(history.bytes, false))?.session !== SESSION) bad('关闭时未使用本轮默认会话；不跟随其他会话路径。')
+  const path = join(settings, SESSION)
+  // JSON can escape one UTF-8 byte as six ASCII bytes; leave room for native metadata.
+  const snapshot = await boundedFile(path, 7 * LIMIT)
+  if (snapshot.info.mtimeNs < history.info.mtimeNs) bad('会话快照早于关闭记录，不能作为回执。')
+  const session = JSON.parse(decode(snapshot.bytes, false)), tab = session?.['000']
+  if (!tab || Object.keys(session).some(k => !['000', 'groups', 'grp', 'tab_index', 'panels'].includes(k)) || tab.file !== draft || tab.kind !== '' || Object.hasOwn(tab, 'pair')) bad('请只保留原草稿标签，直接关闭整扇窗口；不能回填其他标签、配对标签或另存的文件。')
+  let text
+  if (tab.modified === true && typeof tab.text === 'string') {
+    text = tab.text // Includes the legitimate empty dirty buffer. Never fall back to disk here.
+  } else if (tab.modified === false && !Object.hasOwn(tab, 'text')) {
+    if (tab.enc !== 'UTF-8' && tab.enc !== 'UTF-8 with BOM') bad('已保存草稿不是可确认的 UTF-8 编码。')
+    const disk = await boundedFile(draft, LIMIT + 3)
+    if (disk.info.mtimeNs > snapshot.info.mtimeNs) bad('草稿文件在退出记录之后被修改。')
+    text = decode(disk.bytes)
+    if (tab.enc === 'UTF-8 with BOM') {
+      if (!text.startsWith('\uFEFF')) bad('已保存草稿缺少记录中的 UTF-8 签名。')
+      text = text.slice(1) // Strip only the signature; a second U+FEFF is user text.
+    }
+    owned.set(draft, disk.info)
+  } else bad('关闭记录未包含可确认的草稿正文；不会使用上次保存的文件。')
+  if (!text.isWellFormed() || Buffer.byteLength(text) > LIMIT) bad('只支持不超过 1 MiB 的 Unicode 纯文本。')
+  owned.set(path, snapshot.info)
+  return text
+}
+
+export async function launchEditor(config, cwd, draft) {
+  if (!/^[A-Za-z]:[\\/]/.test(cwd)) bad('外部编辑仅支持本地磁盘上的会话工作目录。')
+  const exe = config.executable || join(homedir(), 'Programs', 'cudatext', 'cudatext.exe')
+  if (process.platform !== 'win32' || !/^[A-Za-z]:[\\/]/.test(exe) || !/\.exe$/i.test(exe)) bad('请配置本机编辑器 .exe 的绝对路径，不要填写命令行。')
+  await access(exe).catch(() => bad(`找不到外部编辑器：${exe}`))
+  if (!(await stat(cwd)).isDirectory()) bad('原会话的工作目录不可用。')
+  // Never search for the executable in the conversation workspace, or pass Host secrets to it.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(systemroot|windir|comspec|temp|tmp|userprofile|homedrive|homepath|appdata|localappdata|programfiles(?:\(x86\))?|commonprogramfiles|path|username|lang)$/i.test(k)))
+  const settings = join(dirname(draft), 'settings'), user = join(settings, 'user.json')
+  await mkdir(settings)
+  await writeFile(user, JSON.stringify({ ui_reopen_session: true, ui_reopen_session_cmdline: true, ui_auto_save_session: true, ui_session_save_interval: 0, ui_backup_sessions: 0, ui_history_disabled: 'U' }), { flag: 'wx', mode: 0o600 })
+  const owned = new Map([[user, await privateFile(user)]])
+  const args = ['-n', `-s=${settings}`, cwd, draft]
+  await new Promise((resolve, reject) => {
+    const child = spawn(exe, args, { cwd: dirname(exe), env, shell: false, stdio: 'ignore' })
+    child.once('error', reject)
+    child.once('close', code => code === 0 ? resolve() : reject(new Error(`编辑器异常退出（${code ?? '终止'}）。`)))
+  })
+  return { text: await readCudaDraft(settings, draft, owned), owned }
+}
+
+export async function editorRoute(request, bindOrigin, remoteEnabled, dispatch) {
+  const reply = (value, status = 200) => Response.json(value, { status, headers: { 'cache-control': 'no-store' } })
+  const origin = request.headers.get('origin')
+  const bind = new URL(bindOrigin)
+  const marker = request.headers.get('x-dsh-external-editor')
+  // Desktop checks its renderer origin, strips Origin/Sec-Fetch-Site and authenticates with its own cookie.
+  const desktop = marker === 'desktop' && origin === null && !request.headers.has('sec-fetch-site') && request.headers.has('cookie') && !request.headers.has('authorization')
+  const web = marker === '1' && origin === bind.origin
+  if ((!desktop && !web) || remoteEnabled !== false || !['127.0.0.1', '[::1]', 'localhost'].includes(bind.hostname) || request.headers.get('host') !== bind.host || request.headers.get('content-type')?.split(';')[0] !== 'application/json') return reply({ error: '外部编辑仅接受本机桌面的同源请求。' }, 403)
+  try { return reply(await dispatch(await request.json())) }
+  catch (err) { return reply({ error: err.message }, 400) }
+}
+
+// Retain the receipt until the original composer confirms the replacement.
+export function createEditor({ workspace, launch, temp = tmpdir() }) {
+  const rows = new Map()
+  async function run(row) {
+    try {
+      const { cwd, title } = await workspace(row.view.sessionId)
+      if (!cwd || !isAbsolute(cwd)) bad('原会话的工作目录不可用。')
+      row.dir = await mkdtemp(join(await realpath(temp), 'dsh-editor-'))
+      const stem = (title ?? '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim().slice(0, 80).replace(/[\uD800-\uDBFF]$|[ .]+$/g, '') || '未命名对话'
+      const device = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/i.test(stem)
+      const draft = join(row.dir, `${device ? '_' : ''}${stem}.md`), result = join(row.dir, 'result.txt')
+      // Give the decoder a real signature, even when the first character of the draft itself is U+FEFF.
+      await writeFile(draft, '\uFEFF' + row.view.base, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      const original = await privateFile(draft)
+      const receipt = await launch(cwd, draft, result)
+      row.owned = new Map([[draft, original], ...(receipt?.owned ?? [])])
+      let text = receipt?.text
+      if (text === undefined) { // Injected launchers may supply a standalone UTF-8 receipt instead.
+        const file = await boundedFile(result, LIMIT)
+        text = decode(file.bytes)
+        row.owned.set(result, file.info)
+      }
+      row.view = { ...row.view, state: 'ready', text }
+    } catch (err) {
+      row.view = { ...row.view, state: 'error', error: `${err.message}${row.dir ? ` 草稿目录：${row.dir}` : ''}` }
+    }
+  }
+  return async function dispatch(input) {
+    const { op, sessionId, id, base, revision } = input ?? {}
+    if (typeof sessionId !== 'string' || !/^[\w.:-]{1,160}$/.test(sessionId)) bad('无效的会话标识。')
+    const row = rows.get(sessionId)
+    if (op === 'status') return row?.view ?? null
+    if (typeof id !== 'string' || !uuid.test(id)) bad('无效的编辑请求标识。')
+    if (op === 'ack') {
+      if (!row || row.view.id !== id || row.view.state === 'editing') bad('不能确认另一轮或尚未结束的编辑。')
+      rows.delete(sessionId)
+      if (row.view.state === 'ready') {
+        // Unknown project/session/backup data and files changed since validation may be unique. Leave them alone.
+        for (const [path, before] of row.owned) {
+          try { if (sameFile(before, await privateFile(path))) await unlink(path) } catch { /* already gone or no longer owned */ }
+        }
+        await rmdir(join(row.dir, 'settings')).catch(() => {})
+        await rmdir(row.dir).catch(() => {})
+      }
+      return null
+    }
+    if (op !== 'open' || typeof base !== 'string' || !base.isWellFormed() || Buffer.byteLength(base) > LIMIT || !Number.isSafeInteger(revision) || revision < 0) bad('只支持不超过 1 MiB 的纯文本草稿。')
+    if (row) {
+      if (row.view.id === id && row.view.base === base && row.view.revision === revision) return row.view
+      bad('此对话已有一个外部编辑请求。')
+    }
+    if (rows.size >= 32) bad('已有 32 个未完成的外部编辑请求，请先返回原会话处理结果。')
+    const next = { view: { sessionId, id, base, revision, state: 'editing' } }
+    rows.set(sessionId, next) // Reserve before the first await: a double-click cannot open two windows.
+    void run(next)
+    return next.view
+  }
+}
