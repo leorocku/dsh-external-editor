@@ -7,13 +7,13 @@
     sessions: import('@deepseek-ai/dsh-api-session-controller/client').ISessions
   }
   type Store = import('@deepseek-ai/dsh-client-ui-conversation/client').ConversationStoreState
-  type ButtonProps = Pick<import('@deepseek-ai/dsh-client-ui-slots').PropsRuntime<'conversation.input.right'>, 'useInput' | 'inputActions' | 'sessionId'> & {
+  type ButtonProps = Pick<import('@deepseek-ai/dsh-client-ui-slots').PropsRuntime<'conversation.input.right'>, 'useInput' | 'inputActions' | 'sessionId' | 'useSessionStatus'> & {
     useStore?: import('@deepseek-ai/dsh-client-store').SnapshotSelectorHook<Store>
   }
   type Actions = ButtonProps['inputActions']
   interface Row {
     s: string; listeners: Set<() => void>; version: number; checked: boolean; row: Receipt | null
-    busy?: boolean; note?: string; tried?: boolean; confirmed?: boolean; unlock?: () => void; timer?: ReturnType<typeof setInterval>
+    busy?: boolean; note?: string; tried?: boolean; confirmed?: boolean; editing?: boolean; timer?: ReturnType<typeof setInterval>
     origin?: { ref: import('@deepseek-ai/dsh-api-session-controller/client').SessionReference; id: string; actions: Actions }
   }
   interface Mount {
@@ -48,20 +48,25 @@
     function emit(r: Row) { r.version++; for (const fn of r.listeners) fn() }
     function forgetOrigin(r: Row) { r.origin?.ref.release(); r.origin = undefined }
     function observe(r: Row) { R.useSyncExternalStore(R.useCallback((fn: () => void) => { r.listeners.add(fn); return () => r.listeners.delete(fn) }, [r]), () => r.version) }
-    function overlay({ matched: s }: { matched: string }) { const r = get(s); observe(r); return h('div', { role: 'status', style: { padding: 12 } }, `外部编辑中。请只编辑草稿，完成后直接关闭整扇 CudaText 窗口，无需保存。${r.note || ''}`) }
-    function lock(r: Row, on: boolean) {
-      if (on && !r.unlock) {
-        const origin = r.s
-        r.unlock = ctx.slots.register({ name: 'conversation.composer', priority: 1000,
-          select: ({ sessionId, pendingInteraction }) => sessionId === origin && !pendingInteraction ? origin : null }, overlay)
-      }
-      if (!on && r.unlock) { r.unlock(); r.unlock = undefined }
+    function coverComposer(card: HTMLElement) {
+      // Keep the status outside the inert subtree; anchor it to the real card as it resizes.
+      const mask = card.ownerDocument.createElement('div'), anchor = `--external-editor-${crypto.randomUUID()}`
+      const wasInert = card.inert, previousAnchor = card.style.getPropertyValue('anchor-name')
+      card.style.setProperty('anchor-name', previousAnchor && previousAnchor !== 'none' ? `${previousAnchor}, ${anchor}` : anchor)
+      mask.style.cssText = `position:absolute;position-anchor:${anchor};inset:anchor(top) anchor(right) anchor(bottom) anchor(left);z-index:2;box-sizing:border-box;display:grid;place-items:center;padding:4px 12px;background:rgb(0 0 0 / 70%);color:white;text-align:center;white-space:normal;overflow-wrap:anywhere;`
+      mask.style.borderRadius = getComputedStyle(card).borderRadius
+      mask.setAttribute('role', 'status')
+      mask.textContent = '正在外部编辑器中编辑。请只编辑当前草稿，完成后直接关闭整个外部编辑器窗口，无需保存。'
+      mask.ondragover = mask.ondrop = event => { event.preventDefault(); event.stopPropagation() }
+      card.after(mask)
+      card.inert = true
+      return () => { mask.remove(); card.inert = wasInert; card.style.setProperty('anchor-name', previousAnchor) }
     }
     function receive(r: Row, row: Receipt | null) {
       if (closed) return
       if (row?.id !== r.origin?.id) forgetOrigin(r)
       if (r.row?.id !== row?.id) { r.tried = false; r.confirmed = false }
-      r.row = row; r.checked = true; r.note = ''; lock(r, row?.state === 'editing'); watch(r, row?.state === 'editing'); emit(r)
+      r.row = row; r.checked = true; r.note = ''; r.editing = row?.state === 'editing'; watch(r, row?.state === 'editing'); emit(r)
     }
     function watch(r: Row, on: boolean) {
       if (on && !r.timer) r.timer = setInterval(() => { void poll(r) }, 1200)
@@ -96,10 +101,10 @@
         if (reserved.test(base) || !base.isWellFormed() || new TextEncoder().encode(base).length > 1048576) blocked('只支持 1 MiB 以内、没有编辑器保留字符的 Unicode 纯文本。')
         const id = crypto.randomUUID(), ref = ctx.sessions.retain(m.s, { source: key })
         void ref.ready.catch(() => {})
-        r.origin = { ref, id, actions: m.actions }; r.busy = true; r.note = ''; lock(r, true); emit(r)
+        r.origin = { ref, id, actions: m.actions }; r.busy = true; r.note = ''; r.editing = true; emit(r)
         try { receive(r, await request('open', m.s, { id, base, revision })) }
         catch (e) {
-          try { receive(r, await request('status', m.s)) } catch { lock(r, false); r.checked = false; watch(r, true) }
+          try { receive(r, await request('status', m.s)) } catch { r.editing = false; r.checked = false; watch(r, true) }
           throw e
         } finally { r.busy = false; if (!closed) emit(r) }
       } catch (e) { report(r, e) }
@@ -134,6 +139,11 @@
       const { sessionId: s, inputActions: actions } = props, r = get(s), button = R.useRef<HTMLButtonElement>(null), mount = R.useRef<Mount | null>(null)
       const semantic = props.useStore?.(selectDraft), state = props.useInput(v => v)
       observe(r)
+      const pending = props.useSessionStatus(snapshot => !!snapshot.get(s)?.pendingInteraction)
+      R.useLayoutEffect(() => {
+        const card = button.current?.closest<HTMLElement>('[data-composer-card]')
+        if (r.editing && !pending && card) return coverComposer(card)
+      }, [s, r.editing, pending])
       R.useLayoutEffect(() => {
         const ref = ctx.sessions.retain(s, { source: key }); void ref.ready.catch(() => {})
         const m: Mount = { s, actions, source: ctx.uiSession.bindingSource(ref), button: button.current, row: r }
@@ -167,6 +177,6 @@
         if (!field.isContentEditable || m.row.busy || m.row.row || !m.row.checked) return { status: 'blocked', reason: '原对话当前不可外部编辑。' }
         return { status: 'handled', run: () => open(m) }
       } }))
-    ctx.effect(() => () => { closed = true; for (const r of rows.values()) { watch(r, false); lock(r, false); forgetOrigin(r) } rows.clear() })
+    ctx.effect(() => () => { closed = true; for (const r of rows.values()) { watch(r, false); r.editing = false; emit(r); forgetOrigin(r) } rows.clear() })
   } }
 } })
