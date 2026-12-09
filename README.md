@@ -20,6 +20,10 @@
 
 只处理不超过 1 MiB 的 Unicode 纯文本。手打的 `@路径` 是普通文字；附件或引用卡不会被展开、删除或发送。默认查找 `%USERPROFILE%\Programs\cudatext\cudatext.exe`，也可将 DSH 插件的 `executable` 设为受信任 CudaText 的本机绝对路径，不附命令行参数。仅支持本机 Desktop 回环连接。
 
+## 开发记录
+
+[0.2.2 实现补录（#1）](https://github.com/leorocku/dsh-external-editor/issues/1) 记录已实现并经离线测试的范围。两条架构决策分别说明[为什么要关闭整扇窗口](docs/adr/0001-native-window-receipt.md)，以及[为什么关窗后有时仍需手动确认回填](docs/adr/0002-confirm-origin-before-refill.md)。
+
 ## 验证
 
 运行 `node editor.test.mjs` 和 `node client.test.mjs` 做离线检查。桌面实测应至少覆盖：不保存直接关窗、保存后再改并关窗、删空后关窗，以及两个会话逆序关窗。每次都检查原输入框全文及消息数；进程退出码或模拟测试并不能代替这一步。
