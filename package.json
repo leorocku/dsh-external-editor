@@ -1,6 +1,6 @@
 {
   "name": "dsh-external-editor",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Windows Desktop 外部草稿编辑：关闭 CudaText 后把未保存的全文放回原会话。",
   "type": "module",
   "exports": {

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
-import { access, lstat, mkdir, mkdtemp, open, realpath, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, mkdtemp, open, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -73,6 +74,35 @@ export async function readCudaDraft(settings: string, draft: string, owned: Owne
   return text
 }
 
+// Only the normal window rectangle crosses edit rounds; a history/session file never does.
+const validRect = (value: unknown): value is string => typeof value === 'string' && /^-?\d{1,6},-?\d{1,6},[1-9]\d{0,5},[1-9]\d{0,5}$/.test(value)
+export function windowGeometry(file: string) {
+  let pending = Promise.resolve()
+  return {
+    async restore(settings: string) {
+      await pending
+      try {
+        const rect = decode((await boundedFile(file, 32)).bytes)
+        if (validRect(rect)) await writeFile(join(settings, 'history.json'), JSON.stringify({ pos: { main: rect } }), { flag: 'wx', mode: 0o600 })
+      } catch { /* First run or unavailable preference: use the editor default. */ }
+    },
+    remember(settings: string) {
+      // Preserve close order even when two conversations finish together.
+      pending = pending.then(async () => {
+        const data = JSON.parse(decode((await boundedFile(join(settings, 'history.json'), LIMIT)).bytes, false))
+        const rect: unknown = data?.pos?.main
+        if (!validRect(rect)) return
+        await mkdir(dirname(file), { recursive: true })
+        const temp = `${file}.${randomUUID()}`
+        await writeFile(temp, rect, { flag: 'wx', mode: 0o600 })
+        try { await rename(temp, file) } finally { await unlink(temp).catch(() => {}) }
+      }).catch(() => { /* A window preference must never prevent returning a draft. */ })
+      return pending
+    },
+  }
+}
+const geometry = windowGeometry(join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'dsh-external-editor', 'window-rect'))
+
 export interface EditorConfig { executable?: string }
 
 export async function launchEditor(config: EditorConfig, cwd: string, draft: string) {
@@ -87,12 +117,14 @@ export async function launchEditor(config: EditorConfig, cwd: string, draft: str
   await mkdir(settings)
   await writeFile(user, JSON.stringify({ ui_reopen_session: true, ui_reopen_session_cmdline: true, ui_auto_save_session: true, ui_session_save_interval: 0, ui_backup_sessions: 0, ui_history_disabled: 'U' }), { flag: 'wx', mode: 0o600 })
   const owned = new Map([[user, await privateFile(user)]])
+  await geometry.restore(settings)
   const args = ['-n', `-s=${settings}`, cwd, draft]
   await new Promise<void>((resolve, reject) => {
     const child = spawn(exe, args, { cwd: dirname(exe), env, shell: false, stdio: 'ignore' })
     child.once('error', reject)
     child.once('close', code => code === 0 ? resolve() : reject(new Error(`编辑器异常退出（${code ?? '终止'}）。`)))
   })
+  await geometry.remember(settings)
   return { text: await readCudaDraft(settings, draft, owned), owned }
 }
 
