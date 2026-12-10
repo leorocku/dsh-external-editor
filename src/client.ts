@@ -12,8 +12,8 @@
   }
   type Actions = ButtonProps['inputActions']
   interface Row {
-    s: string; listeners: Set<() => void>; version: number; checked: boolean; row: Receipt | null
-    busy?: boolean; note?: string; tried?: boolean; confirmed?: boolean; editing?: boolean; timer?: ReturnType<typeof setInterval>
+    s: string; listeners: Set<() => void>; version: number; row: Receipt | null
+    busy?: boolean; note?: string; tried?: boolean; confirmed?: boolean; timer?: ReturnType<typeof setInterval>
     origin?: { ref: import('@deepseek-ai/dsh-api-session-controller/client').SessionReference; id: string; actions: Actions }
   }
   interface Mount {
@@ -29,12 +29,17 @@
         || (value.state === 'error' && typeof value.error === 'string'))
   }
   const reserved = /[\uE100-\uE11D\uFFFC]/u
+  const reconnect = '请使用本机 DSH Desktop 或本机回环地址，检查插件已启用、连接正常后再重试。'
   async function request(op: 'open' | 'ack' | 'status', sessionId: string, fields: { id: string; base?: string; revision?: number } | undefined = undefined): Promise<Receipt | null> {
     const res = await fetch('/api/external-editor', { method: 'POST', credentials: 'same-origin', cache: 'no-store',
-      headers: { 'Content-Type': 'application/json', 'X-DSH-External-Editor': window.location.protocol === 'dsh-app:' && window.location.host === 'app' ? 'desktop' : '1' }, body: JSON.stringify({ op, sessionId, ...fields }) })
-    const data: unknown = await res.json()
-    if (!res.ok) blocked(record(data) && typeof data.error === 'string' && data.error || `外部编辑请求失败 (${res.status})`)
-    if (data !== null && !receipt(data, sessionId)) blocked('外部编辑器返回了无效回执。')
+      headers: { 'Content-Type': 'application/json', 'X-DSH-External-Editor': window.location.protocol === 'dsh-app:' && window.location.host === 'app' ? 'desktop' : '1' }, body: JSON.stringify({ op, sessionId, ...fields }) }).catch(() => blocked(`无法连接外部编辑服务。${reconnect}`))
+    const denied = res.status === 401 || res.status === 403
+    const data: unknown = await res.json().catch(() => denied ? null : blocked(`外部编辑服务未返回 JSON（HTTP ${res.status}）。${reconnect}`))
+    const reason = record(data) && typeof data.error === 'string' && data.error
+    if (denied) throw Object.assign(new Error(reason || `外部编辑访问被拒绝（HTTP ${res.status}）。${reconnect}`), { denied })
+    if (!res.ok) blocked(`${reason || `外部编辑请求失败（HTTP ${res.status}）。`}${res.status === 400 && reason ? '' : reconnect}`)
+    if (op === 'open' && data === null) blocked(`外部编辑器没有返回打开回执。${reconnect}`)
+    if (data !== null && !receipt(data, sessionId)) blocked(`外部编辑器返回了无效回执。${reconnect}`)
     return data
   }
   return { inject: ['slots', 'shortcuts', 'sessions', 'uiSession'], apply(ctx: Context) {
@@ -42,15 +47,16 @@
     let closed = false
     function get(s: string): Row {
       let r = rows.get(s)
-      if (!r) { r = { s, listeners: new Set(), version: 0, checked: false, row: null }; rows.set(s, r) }
+      if (!r) { r = { s, listeners: new Set(), version: 0, row: null }; rows.set(s, r) }
       return r
     }
     function emit(r: Row) { r.version++; for (const fn of r.listeners) fn() }
     function forgetOrigin(r: Row) { r.origin?.ref.release(); r.origin = undefined }
     function observe(r: Row) { R.useSyncExternalStore(R.useCallback((fn: () => void) => { r.listeners.add(fn); return () => r.listeners.delete(fn) }, [r]), () => r.version) }
+    let anchorId = 0
     function coverComposer(card: HTMLElement) {
       // Keep the status outside the inert subtree; anchor it to the real card as it resizes.
-      const mask = card.ownerDocument.createElement('div'), anchor = `--external-editor-${crypto.randomUUID()}`
+      const mask = card.ownerDocument.createElement('div'), anchor = `--external-editor-${++anchorId}`
       const wasInert = card.inert, previousAnchor = card.style.getPropertyValue('anchor-name')
       card.style.setProperty('anchor-name', previousAnchor && previousAnchor !== 'none' ? `${previousAnchor}, ${anchor}` : anchor)
       mask.style.cssText = `position:absolute;position-anchor:${anchor};inset:anchor(top) anchor(right) anchor(bottom) anchor(left);z-index:2;box-sizing:border-box;display:grid;place-items:center;padding:4px 12px;background:rgb(0 0 0 / 70%);color:white;text-align:center;white-space:normal;overflow-wrap:anywhere;`
@@ -66,19 +72,25 @@
       if (closed) return
       if (row?.id !== r.origin?.id) forgetOrigin(r)
       if (r.row?.id !== row?.id) { r.tried = false; r.confirmed = false }
-      r.row = row; r.checked = true; r.note = ''; r.editing = row?.state === 'editing'; watch(r, row?.state === 'editing'); emit(r)
+      r.row = row; r.note = ''; watch(r, row?.state === 'editing'); emit(r)
     }
     function watch(r: Row, on: boolean) {
       if (on && !r.timer) r.timer = setInterval(() => { void poll(r) }, 1200)
       if (!on && r.timer) { clearInterval(r.timer); r.timer = undefined }
     }
     function report(r: Row, err: unknown) { if (!closed) { r.note = String(record(err) && err.message || err); emit(r) } }
-    // Serialize all requests for a session. A lost open/ack response is reconciled by status, never by a second write.
-    async function poll(r: Row) {
+    // A slow startup read must not block a click or overwrite a newer receipt.
+    async function restore(r: Row) {
+      if (r.busy) return
+      const version = r.version
+      try { const row = await request('status', r.s); if (!r.busy && r.version === version) receive(r, row) }
+      catch { /* Report availability errors only on user action. */ }
+    }
+    async function poll(r: Row, explicit = false) {
       if (closed || r.busy) return
       r.busy = true
       try { receive(r, await request('status', r.s)) }
-      catch (e) { report(r, e) } finally { r.busy = false; if (!closed) emit(r) }
+      catch (e) { if (explicit || r.row) report(r, e) } finally { r.busy = false; if (!closed) emit(r) }
     }
     function snap(m: Mount) {
       const face = m.source.getSnapshot(), state: unknown = face.hooks.input?.getSnapshot(), node = m.button?.closest('[data-composer-seat]')?.querySelector<HTMLElement>(input)
@@ -95,17 +107,20 @@
     async function open(m: Mount | null) {
       if (!m) return
       const r = m.row
-      if (r.busy || !r.checked || r.row) return
+      if (closed || r.busy || r.row) return
+      if (r.origin) return poll(r, true) // Unknown open outcome: query before allowing another launch.
       try {
         const { draft: base, draftRev: revision } = snap(m)
         if (reserved.test(base) || !base.isWellFormed() || new TextEncoder().encode(base).length > 1048576) blocked('只支持 1 MiB 以内、没有编辑器保留字符的 Unicode 纯文本。')
+        if (!globalThis.crypto?.randomUUID) blocked(`当前页面不能安全打开外部编辑器。${reconnect}`)
         const id = crypto.randomUUID(), ref = ctx.sessions.retain(m.s, { source: key })
         void ref.ready.catch(() => {})
-        r.origin = { ref, id, actions: m.actions }; r.busy = true; r.note = ''; r.editing = true; emit(r)
+        r.origin = { ref, id, actions: m.actions }; r.busy = true; r.note = ''; emit(r)
         try { receive(r, await request('open', m.s, { id, base, revision })) }
         catch (e) {
-          try { receive(r, await request('status', m.s)) } catch { r.editing = false; r.checked = false; watch(r, true) }
-          throw e
+          if (record(e) && e.denied) { forgetOrigin(r); throw e }
+          try { receive(r, await request('status', m.s)) } catch { if (!closed) watch(r, true) }
+          if (!r.row) throw e
         } finally { r.busy = false; if (!closed) emit(r) }
       } catch (e) { report(r, e) }
     }
@@ -119,7 +134,7 @@
       } finally { r.busy = false; if (!closed) emit(r) }
     }
     function applyResult(m: Mount | null, manual: boolean) {
-      if (!m) return
+      if (closed || !m) return
       const r = m.row, row = r.row
       if (!row || row.state !== 'ready' || r.busy || r.confirmed || (!manual && r.tried)) return
       if (!manual && r.origin?.actions !== m.actions) return
@@ -140,10 +155,11 @@
       const semantic = props.useStore?.(selectDraft), state = props.useInput(v => v)
       observe(r)
       const pending = props.useSessionStatus(snapshot => !!snapshot.get(s)?.pendingInteraction)
+      const editing = !closed && r.row?.state === 'editing'
       R.useLayoutEffect(() => {
         const card = button.current?.closest<HTMLElement>('[data-composer-card]')
-        if (r.editing && !pending && card) return coverComposer(card)
-      }, [s, r.editing, pending])
+        if (editing && !pending && card) return coverComposer(card)
+      }, [s, editing, pending])
       R.useLayoutEffect(() => {
         const ref = ctx.sessions.retain(s, { source: key }); void ref.ready.catch(() => {})
         const m: Mount = { s, actions, source: ctx.uiSession.bindingSource(ref), button: button.current, row: r }
@@ -151,18 +167,18 @@
         return () => { mounts.delete(m); mount.current = null; ref.release() }
       }, [s, actions])
       R.useLayoutEffect(() => { if (mount.current) Object.assign(mount.current, { draft: semantic, hasStore: !!props.useStore, renderRev: state?.draftRev }) })
-      R.useEffect(() => { void poll(r) }, [r])
+      R.useEffect(() => { void restore(r) }, [r])
       R.useEffect(() => { if (mount.current) applyResult(mount.current, false) }, [r, r.version, actions, semantic, state])
       const b = (label: string, run: () => void) => h('button', { type: 'button', onClick: run }, label)
       const row = r.row, ready = row?.state === 'ready', error = row?.state === 'error'
       return h('div', { style: { position: 'relative' } }, h('button', { type: 'button', ref: button, title: '在外部编辑器中编辑草稿 (Ctrl+G)', 'aria-label': '外部编辑草稿',
-        disabled: !r.checked || !!row || r.busy, onClick: () => open(mount.current) }, '外部编辑'),
+        disabled: !!row || !!r.busy, onClick: () => open(mount.current) }, '外部编辑'),
         (r.note || ready || error) && h('div', { role: 'status', style: { position: 'absolute', bottom: '100%', right: 0, zIndex: 2, width: 'min(28rem, 70vw)', padding: 8, background: 'Canvas', color: 'CanvasText', border: '1px solid', whiteSpace: 'normal' } },
           error ? row.error : ready ? (r.confirmed ? '回填确认待重试。' : '外部结果已保留；未确认前不会覆盖当前草稿。') : null,
           r.note && h('div', null, r.note), ready && !r.confirmed && h('textarea', { readOnly: true, value: row.text, 'aria-label': '外部编辑结果（可复制）', style: { width: '100%' } }),
           ready && !r.confirmed && b('用外部结果替换当前草稿', () => applyResult(mount.current, true)),
           (error || ready) && b(r.confirmed ? '重试确认' : ready ? '保留当前草稿并丢弃外部结果' : '知道了，保留原稿', () => ack(r)),
-          !row && b(r.checked ? '关闭提示' : '重新连接', () => { if (r.checked) { r.note = ''; emit(r) } else void poll(r) })))
+          r.note && b('关闭提示', () => { r.note = ''; emit(r) })))
     }
     ctx.slots.inject('conversation.input.right', () => {
       const store = ctx.slots.entries('conversation.session').find(e => e.store && 'spec' in e.store && e.store.spec?.persist === 'dsh.conversation')?.store
@@ -174,9 +190,9 @@
         if (!field || modal || !field.contains(document.activeElement)) return { status: 'pass' }
         const m = [...mounts].find(m => m.button?.closest(root) === field.closest(root))
         if (!m) return { status: 'pass' }
-        if (!field.isContentEditable || m.row.busy || m.row.row || !m.row.checked) return { status: 'blocked', reason: '原对话当前不可外部编辑。' }
+        if (!field.isContentEditable || m.row.busy || m.row.row) return { status: 'blocked', reason: '原对话当前不可外部编辑。' }
         return { status: 'handled', run: () => open(m) }
       } }))
-    ctx.effect(() => () => { closed = true; for (const r of rows.values()) { watch(r, false); r.editing = false; emit(r); forgetOrigin(r) } rows.clear() })
+    ctx.effect(() => () => { closed = true; for (const r of rows.values()) { watch(r, false); emit(r); forgetOrigin(r) } rows.clear() })
   } }
 } })

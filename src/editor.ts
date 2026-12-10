@@ -1,17 +1,18 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
-import { access, lstat, mkdir, mkdtemp, open, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { access, constants, lstat, mkdir, mkdtemp, open, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { EditorReceipt } from './protocol.js'
 
 const LIMIT = 1024 * 1024
 const uuid = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i
-function bad(message: string): never { throw new Error(message) }
+class EditorError extends Error {}
+function bad(message: string): never { throw new EditorError(message) }
+const localDrive = (path: unknown): path is string => typeof path === 'string' && /^[A-Za-z]:[\\/]/.test(path)
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-const messageOf = (err: unknown) => record(err) ? err.message : undefined
 const validSessionId = (id: unknown): id is SessionId => typeof id === 'string' && /^[\w.:-]{1,160}$/.test(id)
 
 const SESSION = 'default.cuda-session'
@@ -105,12 +106,19 @@ const geometry = windowGeometry(join(process.env.LOCALAPPDATA || join(homedir(),
 
 export interface EditorConfig { executable?: string }
 
-export async function launchEditor(config: EditorConfig, cwd: string, draft: string) {
-  if (!/^[A-Za-z]:[\\/]/.test(cwd)) bad('外部编辑仅支持本地磁盘上的会话工作目录。')
+export async function preflight(config: EditorConfig, cwd: unknown, platform = process.platform) {
+  if (platform !== 'win32') bad('外部编辑只支持 Windows；请在本机 Windows 上打开此对话。')
+  if (!localDrive(cwd)) bad('请将原会话的工作目录切换到本机盘符下的绝对路径。')
+  if (!(await stat(cwd).catch(() => null))?.isDirectory()) bad('请确认原会话的工作目录存在且可访问，或切换到可用目录。')
   const exe = config.executable || join(homedir(), 'Programs', 'cudatext', 'cudatext.exe')
-  if (process.platform !== 'win32' || !/^[A-Za-z]:[\\/]/.test(exe) || !/\.exe$/i.test(exe)) bad('请配置本机编辑器 .exe 的绝对路径，不要填写命令行。')
-  await access(exe).catch(() => bad(`找不到外部编辑器：${exe}`))
-  if (!(await stat(cwd)).isDirectory()) bad('原会话的工作目录不可用。')
+  if (!localDrive(exe) || !/\.exe$/i.test(exe)) bad('请将插件 executable 设为本机 CudaText .exe 的绝对路径，不要填写命令行。')
+  if (!(await stat(exe).catch(() => null))?.isFile()) bad('未找到可用的 CudaText 程序文件；请安装 CudaText 或修正插件 executable。')
+  await access(exe, constants.R_OK).catch(() => bad('无法读取 CudaText 程序；请检查 executable 的文件权限。'))
+  return exe
+}
+
+export async function launchEditor(config: EditorConfig | string, cwd: string, draft: string) {
+  const exe = typeof config === 'string' ? config : await preflight(config, cwd)
   // Never search for the executable in the conversation workspace, or pass Host secrets to it.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(systemroot|windir|comspec|temp|tmp|userprofile|homedrive|homepath|appdata|localappdata|programfiles(?:\(x86\))?|commonprogramfiles|path|username|lang)$/i.test(k)))
   const settings = join(dirname(draft), 'settings'), user = join(settings, 'user.json')
@@ -121,8 +129,8 @@ export async function launchEditor(config: EditorConfig, cwd: string, draft: str
   const args = ['-n', `-s=${settings}`, cwd, draft]
   await new Promise<void>((resolve, reject) => {
     const child = spawn(exe, args, { cwd: dirname(exe), env, shell: false, stdio: 'ignore' })
-    child.once('error', reject)
-    child.once('close', code => code === 0 ? resolve() : reject(new Error(`编辑器异常退出（${code ?? '终止'}）。`)))
+    child.once('error', () => reject(new EditorError('无法启动 CudaText；请检查 executable 和运行权限。')))
+    child.once('close', code => code === 0 ? resolve() : reject(new EditorError('CudaText 异常退出；请重试并正常关闭整扇窗口。')))
   })
   await geometry.remember(settings)
   return { text: await readCudaDraft(settings, draft, owned), owned }
@@ -136,25 +144,26 @@ export async function editorRoute(request: Request, bindOrigin: string, remoteEn
   // Desktop checks its renderer origin, strips Origin/Sec-Fetch-Site and authenticates with its own cookie.
   const desktop = marker === 'desktop' && origin === null && !request.headers.has('sec-fetch-site') && request.headers.has('cookie') && !request.headers.has('authorization')
   const web = marker === '1' && origin === bind.origin
-  if ((!desktop && !web) || remoteEnabled !== false || !['127.0.0.1', '[::1]', 'localhost'].includes(bind.hostname) || request.headers.get('host') !== bind.host || request.headers.get('content-type')?.split(';')[0] !== 'application/json') return reply({ error: '外部编辑仅接受本机桌面的同源请求。' }, 403)
+  if (remoteEnabled !== false || !['127.0.0.1', '[::1]', 'localhost'].includes(bind.hostname)) return reply({ error: '请关闭远程访问，并从本机回环地址使用外部编辑。' }, 403)
+  if ((!desktop && !web) || request.headers.get('host') !== bind.host || request.headers.get('content-type')?.split(';')[0] !== 'application/json') return reply({ error: '请从本机同源的 DSH 页面或桌面应用重新打开外部编辑。' }, 403)
   try { return reply(await dispatch(await request.json())) }
-  catch (err) { return reply({ error: messageOf(err) }, 400) }
+  catch (err) { return reply({ error: err instanceof EditorError ? err.message : '请求无法处理，请刷新原对话后重试。' }, 400) }
 }
 
-interface EditorOptions {
-  workspace(id: SessionId): Promise<{ cwd: string; title?: string }>
-  launch(cwd: string, draft: string, result: string): Promise<{ text?: string; owned?: OwnedFiles } | void>
-  temp?: string
-}
-interface Row { view: EditorReceipt; dir?: string; owned: OwnedFiles }
+interface Workspace { cwd: string; title?: string }
+type Launch = (cwd: string, draft: string, result: string) => Promise<{ text?: string; owned?: OwnedFiles } | void>
+type EditorOptions = { workspace(id: SessionId): Promise<Workspace> | Workspace; temp?: string } & (
+  | { check?: undefined; launch: Launch }
+  | { check(cwd: string): Promise<string> | string; launch?: (exe: string, ...args: Parameters<Launch>) => ReturnType<Launch> }
+)
+interface Row { view: EditorReceipt; dir?: string; owned: OwnedFiles; pending?: Promise<EditorReceipt> }
 
 // Retain the receipt until the original composer confirms the replacement.
-export function createEditor({ workspace, launch, temp = tmpdir() }: EditorOptions) {
+export function createEditor(options: EditorOptions) {
+  const { workspace, temp = tmpdir() } = options
   const rows = new Map<SessionId, Row>()
-  async function run(row: Row, sessionId: SessionId) {
+  async function run(row: Row, { cwd, title }: Workspace, launch: Launch) {
     try {
-      const { cwd, title } = await workspace(sessionId)
-      if (!cwd || !isAbsolute(cwd)) bad('原会话的工作目录不可用。')
       row.dir = await mkdtemp(join(await realpath(temp), 'dsh-editor-'))
       const stem = (title ?? '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim().slice(0, 80).replace(/[\uD800-\uDBFF]$|[ .]+$/g, '') || '未命名对话'
       const device = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/i.test(stem)
@@ -172,14 +181,15 @@ export function createEditor({ workspace, launch, temp = tmpdir() }: EditorOptio
       }
       row.view = { ...row.view, state: 'ready', text }
     } catch (err) {
-      row.view = { ...row.view, state: 'error', error: `${messageOf(err)}${row.dir ? ` 草稿目录：${row.dir}` : ''}` }
+      const reason = err instanceof EditorError ? err.message : '无法创建或验证本轮草稿；请检查临时目录权限，并正常关闭 CudaText 整扇窗口。'
+      row.view = { ...row.view, state: 'error', error: reason + (row.dir ? ` 可在系统临时目录的 ${basename(row.dir)} 中恢复草稿。` : '') }
     }
   }
   return async function dispatch(input: unknown): Promise<EditorReceipt | null> {
     const { op, sessionId, id, base, revision } = record(input) ? input : {}
     if (!validSessionId(sessionId)) bad('无效的会话标识。')
     const row = rows.get(sessionId)
-    if (op === 'status') return row?.view ?? null
+    if (op === 'status') return row?.pending?.catch(() => null) ?? row?.view ?? null
     if (typeof id !== 'string' || !uuid.test(id)) bad('无效的编辑请求标识。')
     if (op === 'ack') {
       if (!row || row.view.id !== id || row.view.state === 'editing') bad('不能确认另一轮或尚未结束的编辑。')
@@ -196,13 +206,30 @@ export function createEditor({ workspace, launch, temp = tmpdir() }: EditorOptio
     }
     if (op !== 'open' || typeof base !== 'string' || !base.isWellFormed() || Buffer.byteLength(base) > LIMIT || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) bad('只支持不超过 1 MiB 的纯文本草稿。')
     if (row) {
-      if (row.view.id === id && row.view.base === base && row.view.revision === revision) return row.view
+      if (row.view.id === id && row.view.base === base && row.view.revision === revision) return row.pending ?? row.view
       bad('此对话已有一个外部编辑请求。')
     }
     if (rows.size >= 32) bad('已有 32 个未完成的外部编辑请求，请先返回原会话处理结果。')
     const next: Row = { view: { sessionId, id, base, revision, state: 'editing' }, owned: new Map() }
     rows.set(sessionId, next) // Reserve before the first await: a double-click cannot open two windows.
-    void run(next, sessionId)
-    return next.view
+    next.pending = (async () => {
+      try {
+        const info = await workspace(sessionId)
+        if (options.check) {
+          const exe = await options.check(info?.cwd)
+          const launch = options.launch ?? launchEditor
+          void run(next, info, (cwd, draft, result) => launch(exe, cwd, draft, result))
+        } else {
+          if (!info?.cwd || !isAbsolute(info.cwd)) bad('原会话的工作目录不可用。')
+          void run(next, info, options.launch)
+        }
+        return next.view
+      } catch (err) {
+        rows.delete(sessionId)
+        if (err instanceof EditorError) throw err
+        bad('无法读取原会话的工作目录；请重新打开原对话并检查目录。')
+      } finally { delete next.pending }
+    })()
+    return next.pending
   }
 }

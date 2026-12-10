@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 const code = await readFile(new URL('./client.js', import.meta.url), 'utf8')
 const settle = () => new Promise(resolve => setImmediate(resolve))
 // Exercise the shipped loader entry, handlers and effects; no Desktop/profile or React installation needed.
-function harness(location = { protocol: 'dsh-app:', host: 'app' }) {
+function harness(location = { protocol: 'dsh-app:', host: 'app' }, reply, crypto = { randomUUID }) {
   const receipts = new Map()
   let button, shortcut, active, failAck, writes = 0, id = 0
   const timers = new Map(), cleanup = [], doc = {}, calls = [], sessions = new Map()
@@ -27,9 +27,10 @@ function harness(location = { protocol: 'dsh-app:', host: 'app' }) {
     sessions: { retain(s) { return { s, ready: Promise.resolve(), release() {} } } },
     uiSession: { bindingSource: ref => ({ getSnapshot() { const m = sessions.get(ref.s); return { key: ref.s, props: { inputActions: m.actions }, hooks: { input: { getSnapshot: () => m.state } } } } }) } }
   vm.runInNewContext(code, { window: { location, __ModuleLoader__: { load: bundle => bundle.factory(() => react).apply(ctx) } },
-    document: doc, getComputedStyle: () => ({ borderRadius: '16px' }), TextEncoder, crypto: { randomUUID }, setInterval(fn) { timers.set(++id, fn); return id }, clearInterval: i => timers.delete(i),
+    document: doc, getComputedStyle: () => ({ borderRadius: '16px' }), TextEncoder, crypto, setInterval(fn) { timers.set(++id, fn); return id }, clearInterval: i => timers.delete(i),
     async fetch(_, opts) { assert.equal(opts.headers['X-DSH-External-Editor'], location.protocol === 'http:' ? '1' : 'desktop'); const x = JSON.parse(opts.body); calls.push(x.op)
       assert.ok(['status', 'open', 'ack'].includes(x.op))
+      if (reply) return reply(x)
       if (x.op === 'open') receipts.set(x.sessionId, { ...x, state: 'editing' })
       if (x.op === 'ack') { assert.equal(x.id, receipts.get(x.sessionId)?.id); receipts.delete(x.sessionId); if (failAck) throw Error('ack response lost') }
       const row = receipts.get(x.sessionId)
@@ -51,6 +52,7 @@ function harness(location = { protocol: 'dsh-app:', host: 'app' }) {
     m.render = () => { active = m; m.i = 0; m.tree = button({ sessionId: s, inputActions: m.actions, useSessionStatus: f => f(new Map([[s, { pendingInteraction: m.pending }]])), useInput: f => f(m.state), useStore: f => f({ draft: m.semantic }) }); m.effects.splice(0).forEach(f => f()) }
     m.unmount = () => { m.button.isConnected = false; m.hooks.forEach(h => h.release?.()); m.hooks = [] }
     m.open = () => m.tree.children[0].props.onClick()
+    m.notice = () => m.tree.children[1]?.children?.flatMap(c => typeof c === 'string' ? [c] : c?.children ?? []).join(' ') ?? ''
     m.render(); return m
   }
   return { mount, doc, calls, get shortcut() { return shortcut }, get writes() { return writes }, get row() { return receipts.get('origin') ?? null },
@@ -112,4 +114,70 @@ test('rich quotes, host error, same-text new revision, and reload all preserve t
   assert.equal(fresh.row.state, 'ready'); assert.equal(fresh.writes, 0); assert.equal(fresh.calls.includes('ack'), false)
   const buttons = remount.tree.children[1].children.filter(c => c?.tag === 'button'); buttons[0].props.onClick(); await settle()
   assert.equal(fresh.row, null); assert.equal(fresh.writes, 0); fresh.stop(); h.stop()
+})
+
+const json = (data, status = 200) => ({ ok: status === 200, status, json: async () => data })
+for (const [failure, reply, hint, denied] of [
+  ['denied', () => json({ error: '请关闭远程访问后重试。' }, 403), /关闭远程访问/, true],
+  ['unauthorized', () => json(null, 401), /HTTP 401.*回环/, true],
+  ['offline', () => { throw Error('Failed to fetch') }, /无法连接.*回环/],
+  ['not JSON', () => ({ ok: false, status: 502, json: async () => { throw SyntaxError() } }), /JSON.*502.*回环/],
+]) test(`${failure}: silent restore, actionable shortcut error, dismiss and retry without duplicate open`, async () => {
+  const h = harness(undefined, reply), m = h.mount(); await settle(); m.render()
+  assert.equal(m.notice(), ''); assert.equal(m.tree.children[0].props.disabled, false)
+  h.doc.activeElement = m.field; const shortcut = h.shortcut.resolve({ target: m.field }); assert.equal(shortcut.status, 'handled')
+  await shortcut.run(); m.render(); assert.match(m.notice(), hint); assert.equal(m.card.inert, false)
+  m.tree.children[1].children.find(c => c?.children?.[0] === '关闭提示').props.onClick(); m.render(); assert.equal(m.notice(), '')
+  await m.open(); assert.deepEqual(h.calls, denied ? ['status', 'open', 'open'] : ['status', 'open', 'status', 'status'])
+  assert.equal(m.state.draft, '> ordinary Markdown'); h.stop()
+})
+
+test('double click while opening leaves card editable; lost response recovers the editing receipt', async () => {
+  let row, rejectOpen
+  const h = harness(undefined, body => {
+    if (body.op === 'status') return json(row ?? null)
+    row = { ...body, state: 'editing' }; return new Promise((_, reject) => { rejectOpen = reject })
+  }), m = h.mount(); await settle(); m.render(); const opened = m.open(); await m.open(); m.render()
+  assert.equal(m.card.inert, false); assert.deepEqual(h.calls, ['status', 'open'])
+  m.semantic = '继续输入'; m.state = { ...m.state, draft: m.semantic, draftRev: 1 }; rejectOpen(Error('lost response')); await opened; m.render()
+  assert.equal(m.card.inert, true); assert.equal(m.notice(), ''); assert.equal(m.state.draft, '继续输入'); h.stop()
+})
+
+test('slow startup status cannot block open or subsequently unlock the card', async () => {
+  let finish
+  const h = harness(undefined, body => body.op === 'status' ? new Promise(r => { finish = r }) : json({ ...body, state: 'editing' })), m = h.mount()
+  assert.equal(m.tree.children[0].props.disabled, false); m.card.style['anchor-name'] = '--host'
+  await m.open(); m.render(); assert.equal(m.card.inert, true); assert.match(m.card.style['anchor-name'], /^--host, --/)
+  finish(json(null)); await settle(); m.render(); assert.equal(m.card.inert, true)
+  m.pending = {}; m.render(); assert.equal(m.card.style['anchor-name'], '--host')
+  m.card.inert = true; m.pending = undefined; m.render(); assert.ok(m.mask)
+  m.pending = {}; m.render(); assert.equal(m.card.inert, true); assert.equal(m.mask, null); h.stop()
+})
+
+for (const [key, value, reason] of [['draftRev', '1', /不可编辑/], ['attachmentIds', {}, /附件/], ['occurrences', '', /附件/]]) {
+  test(`invalid ${key} is blocked locally`, async () => {
+    const h = harness(), m = h.mount(); await settle(); m.state[key] = value; m.render(); await m.open(); m.render()
+    assert.deepEqual(h.calls, ['status']); assert.match(m.notice(), reason); assert.equal(m.card.inert, false); h.stop()
+  })
+}
+
+test('unavailable secure UUID does not submit draft', async () => {
+  const h = harness(undefined, undefined, {}), m = h.mount(); await settle(); m.render(); await m.open(); m.render()
+  assert.match(m.notice(), /回环/); assert.deepEqual(h.calls, ['status']); assert.equal(m.card.inert, false); h.stop()
+})
+
+for (const [name, response, hint] of [
+  ['host preflight', json({ error: '找不到 CudaText，请在插件设置中配置 executable。' }, 400), /配置 executable/],
+  ['absent open receipt', json(null), /没有返回打开回执/], ['invalid receipt', json({}), /无效回执/],
+]) test(`${name}: show reason, keep draft editable and allow retry`, async () => {
+  const h = harness(undefined, body => body.op === 'status' ? json(null) : response), m = h.mount(); await settle(); m.render(); await m.open(); m.render()
+  assert.match(m.notice(), hint); assert.equal(m.state.draft, '> ordinary Markdown'); assert.equal(m.card.inert, false)
+  assert.equal(m.tree.children[0].props.disabled, false); h.stop()
+})
+
+test('restored ready receipt is only refilled after explicit confirmation', async () => {
+  const h = harness(); h.reloadReceipt({ sessionId: 'origin', id: 'previous', base: 'a', revision: 0, state: 'ready', text: '结果' })
+  const m = h.mount('origin', '当前'); await settle(); m.render(); assert.equal(m.state.draft, '当前'); assert.equal(m.tree.children[0].props.disabled, true)
+  m.tree.children[1].children.find(c => c?.children?.[0] === '用外部结果替换当前草稿').props.onClick(); await settle()
+  assert.equal(m.state.draft, '结果'); assert.deepEqual(h.calls, ['status', 'ack']); h.stop()
 })
