@@ -16,6 +16,7 @@ __pycache__/
 /client.js
 
 # 插件安装包，以及已撤回的独立 CudaText 桥接插件
+/local-release/
 /dsh-external-editor-*.tgz
 /cuda_dsh_bridge.zip
 /cuda/
