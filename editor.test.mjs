@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
-import { createEditor, editorRoute, readCudaDraft } from './editor.js'
+import { createEditor, editorRoute, readCudaDraft, windowGeometry } from './editor.js'
 
 test('native whole-window receipt: never guess missing, ambiguous or discarded text', async t => {
   const settings = await mkdtemp(join(tmpdir(), 'dsh-native-test-'))
@@ -33,6 +33,26 @@ test('native whole-window receipt: never guess missing, ambiguous or discarded t
   await writeFile(draft, 'missing signature'); await clean('UTF-8 with BOM'); await assert.rejects(read())
   await clean('UTF-16 LE'); await assert.rejects(read())
   await receipt({ '000': tab }); await history('other.cuda-session'); await assert.rejects(read())
+})
+
+test('only the last normally closed window rectangle is shared, including after restart', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-window-test-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const file = join(root, 'prefs', 'window-rect'), geometry = windowGeometry(file)
+  const [a, b, c] = await Promise.all(['a', 'b', 'c'].map(name => mkdtemp(join(root, name))))
+  const history = dir => join(dir, 'history.json')
+  await geometry.restore(a)
+  await assert.rejects(readFile(history(a)), { code: 'ENOENT' })
+  const save = (dir, main) => writeFile(history(dir), JSON.stringify({ session: 'private', pos: { main }, secret: 'draft' }))
+  await save(a, '30,30,1024,800'); await save(b, '-1920,-40,900,700')
+  await Promise.all([geometry.remember(a), geometry.remember(b), geometry.restore(c)])
+  assert.deepEqual(JSON.parse(await readFile(history(c))), { pos: { main: '-1920,-40,900,700' } })
+  await save(b, '30,40,0,800'); await geometry.remember(b)
+  assert.equal(await readFile(file, 'utf8'), '-1920,-40,900,700')
+  await rm(history(c)); await windowGeometry(file).restore(c)
+  assert.deepEqual(JSON.parse(await readFile(history(c))), { pos: { main: '-1920,-40,900,700' } })
+  await writeFile(file, 'not a rectangle'); await rm(history(c)); await geometry.restore(c)
+  await assert.rejects(readFile(history(c)), { code: 'ENOENT' })
 })
 
 test('local owner route: require an exact loopback origin even for a valid operation', async () => {

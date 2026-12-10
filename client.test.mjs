@@ -8,7 +8,7 @@ const code = await readFile(new URL('./client.js', import.meta.url), 'utf8')
 const settle = () => new Promise(resolve => setImmediate(resolve))
 // Exercise the shipped loader entry, handlers and effects; no Desktop/profile or React installation needed.
 function harness(location = { protocol: 'dsh-app:', host: 'app' }) {
-  const receipts = new Map(), locks = new Set()
+  const receipts = new Map()
   let button, shortcut, active, failAck, writes = 0, id = 0
   const timers = new Map(), cleanup = [], doc = {}, calls = [], sessions = new Map()
   const react = {
@@ -23,11 +23,11 @@ function harness(location = { protocol: 'dsh-app:', host: 'app' }) {
   react.useLayoutEffect = react.useEffect
   const ctx = { effect(fn) { cleanup.push(fn()) }, shortcuts: { register(o) { shortcut = o } },
     slots: { inject(_, f) { f() }, entries: () => [{ store: { spec: { persist: 'dsh.conversation' } } }],
-      register(o, component) { if (o.select) { locks.add(o); return () => locks.delete(o) } button = component; return () => {} } },
+      register(o, component) { assert.equal(o.name, 'conversation.input.right'); button = component; return () => {} } },
     sessions: { retain(s) { return { s, ready: Promise.resolve(), release() {} } } },
     uiSession: { bindingSource: ref => ({ getSnapshot() { const m = sessions.get(ref.s); return { key: ref.s, props: { inputActions: m.actions }, hooks: { input: { getSnapshot: () => m.state } } } } }) } }
   vm.runInNewContext(code, { window: { location, __ModuleLoader__: { load: bundle => bundle.factory(() => react).apply(ctx) } },
-    document: doc, TextEncoder, crypto: { randomUUID }, setInterval(fn) { timers.set(++id, fn); return id }, clearInterval: i => timers.delete(i),
+    document: doc, getComputedStyle: () => ({ borderRadius: '16px' }), TextEncoder, crypto: { randomUUID }, setInterval(fn) { timers.set(++id, fn); return id }, clearInterval: i => timers.delete(i),
     async fetch(_, opts) { assert.equal(opts.headers['X-DSH-External-Editor'], location.protocol === 'http:' ? '1' : 'desktop'); const x = JSON.parse(opts.body); calls.push(x.op)
       assert.ok(['status', 'open', 'ack'].includes(x.op))
       if (x.op === 'open') receipts.set(x.sessionId, { ...x, state: 'editing' })
@@ -43,14 +43,17 @@ function harness(location = { protocol: 'dsh-app:', host: 'app' }) {
       m.semantic = text; m.state = { ...m.state, draft: text, draftRev: span.draftRev + 1 }; writes++; return true
     } }
     const container = { getAttribute: () => s, querySelector: () => m.field }
-    m.button = { isConnected: true, closest: () => container }
+    m.card = { inert: false, style: { getPropertyValue(k) { return this[k] ?? '' }, setProperty(k, v) { this[k] = v } },
+      ownerDocument: { createElement() { return { style: {}, setAttribute(k, v) { this[k] = v }, remove() { m.mask = null } } } },
+      after(mask) { assert.ok(!m.mask); m.mask = mask } }
+    m.button = { isConnected: true, closest: sel => sel === '[data-composer-card]' ? m.card : container }
     m.field = { isContentEditable: true, contains: target => target === m.field, querySelector: () => null, getClientRects: () => [1], closest: sel => sel.includes('conversation-session') ? container : m.field }
-    m.render = () => { active = m; m.i = 0; m.tree = button({ sessionId: s, inputActions: m.actions, useInput: f => f(m.state), useStore: f => f({ draft: m.semantic }) }); m.effects.splice(0).forEach(f => f()) }
+    m.render = () => { active = m; m.i = 0; m.tree = button({ sessionId: s, inputActions: m.actions, useSessionStatus: f => f(new Map([[s, { pendingInteraction: m.pending }]])), useInput: f => f(m.state), useStore: f => f({ draft: m.semantic }) }); m.effects.splice(0).forEach(f => f()) }
     m.unmount = () => { m.button.isConnected = false; m.hooks.forEach(h => h.release?.()); m.hooks = [] }
     m.open = () => m.tree.children[0].props.onClick()
     m.render(); return m
   }
-  return { mount, doc, calls, get shortcut() { return shortcut }, get lock() { return locks.values().next().value ?? null }, locks, get writes() { return writes }, get row() { return receipts.get('origin') ?? null },
+  return { mount, doc, calls, get shortcut() { return shortcut }, get writes() { return writes }, get row() { return receipts.get('origin') ?? null },
     next(v, s = 'origin') { Object.assign(receipts.get(s), v) }, loseAck() { failAck = true }, async tick() { [...timers.values()].forEach(fn => fn()); await settle() },
     reloadReceipt(v) { receipts.set(v.sessionId, v) }, stop() { cleanup.forEach(f => f?.()) } }
 }
@@ -60,21 +63,27 @@ test('focused shortcut, ordinary Markdown, origin-only lock; close while unmount
   const resolve = () => h.shortcut.resolve({ target: origin.field, modal: null })
   h.doc.activeElement = other.field; assert.equal(resolve().status, 'pass'); h.doc.activeElement = origin.field
   assert.equal(resolve().status, 'handled'); await resolve().run(); assert.equal(h.row.base, '> ordinary Markdown')
-  assert.equal(h.lock.select({ sessionId: 'other' }), null); assert.equal(h.lock.select({ sessionId: 'origin', pendingInteraction: {} }), null)
-  assert.equal(h.lock.select({ sessionId: 'origin' }), 'origin'); origin.unmount(); h.next({ state: 'ready', text: '' }); h.loseAck(); await h.tick()
-  assert.equal(h.lock, null); assert.equal(h.writes, 0); other.render(); assert.equal(other.state.draft, 'untouched')
+  origin.render(); other.render(); assert.ok(origin.card.inert); assert.equal(other.card.inert, false)
+  assert.equal(origin.mask.role, 'status'); assert.equal(origin.mask.textContent, '正在外部编辑器中编辑。请只编辑当前草稿，完成后直接关闭整个外部编辑器窗口，无需保存。')
+  assert.equal(origin.mask.style.borderRadius, '16px'); assert.match(origin.mask.style.cssText, /0 0 0 \/ 70%/)
+  for (const handle of [origin.mask.ondragover, origin.mask.ondrop]) {
+    const event = { preventDefault() { this.prevented = true }, stopPropagation() { this.stopped = true } }; handle(event); assert.ok(event.prevented && event.stopped)
+  }
+  origin.pending = {}; origin.render(); assert.equal(origin.mask, null); assert.equal(origin.card.inert, false)
+  origin.pending = undefined; origin.render(); assert.ok(origin.card.inert); origin.unmount(); assert.equal(origin.card.inert, false)
+  h.next({ state: 'ready', text: '' }); h.loseAck(); await h.tick()
+  assert.equal(h.writes, 0); other.render(); assert.equal(other.state.draft, 'untouched')
   h.mount(); await settle(); origin.render(); await settle(); origin.render(); assert.equal(h.writes, 1); assert.equal(origin.state.draft, ''); assert.equal(h.row, null); h.stop()
 })
 
 test('two composers closed in reverse: independent locks, exact text and one write per session', async () => {
   const h = harness(), a = h.mount('A', 'first'), b = h.mount('B', 'second'); await settle(); a.render(); b.render()
-  await a.open(); await b.open()
-  const locked = s => [...h.locks].some(lock => lock.select({ sessionId: s }) === s)
-  assert.ok(locked('A') && locked('B')); assert.equal(locked('C'), false)
+  await a.open(); await b.open(); a.render(); b.render()
+  assert.ok(a.card.inert && b.card.inert); assert.notEqual(a.card.style['anchor-name'], b.card.style['anchor-name'])
   for (const [m, text] of [[b, ''], [a, '@路径\n  第三行\n']]) {
     h.next({ state: 'ready', text }, m.s); await h.tick(); a.render(); b.render(); await settle()
-    assert.equal(m.state.draft, text); assert.equal(locked(m.s), false)
-    if (m === b) { assert.equal(a.state.draft, 'first'); assert.ok(locked('A')) }
+    assert.equal(m.state.draft, text); assert.equal(m.card.inert, false); assert.equal(m.mask, null)
+    if (m === b) { assert.equal(a.state.draft, 'first'); assert.ok(a.card.inert) }
   }
   assert.equal(b.state.draft, ''); assert.equal(h.writes, 2); assert.equal(h.calls.filter(op => op === 'ack').length, 2); h.stop()
 })
@@ -95,8 +104,8 @@ test('literal @path is text; attachment and reference chips never leave the comp
 test('rich quotes, host error, same-text new revision, and reload all preserve the visible draft', async () => {
   const h = harness(), m = h.mount(); await settle(); const plain = m.semantic
   m.semantic = { text: plain, references: [], quotes: [{}] }; m.render(); await m.open(); assert.equal(h.row, null)
-  m.semantic = plain; m.render(); await m.open(); h.next({ state: 'error', error: 'host error' }); await h.tick(); m.render()
-  assert.equal(h.lock, null); assert.equal(m.state.draft, plain); assert.equal(h.writes, 0)
+  m.semantic = plain; m.render(); await m.open(); m.render(); assert.ok(m.card.inert); h.next({ state: 'error', error: 'host error' }); await h.tick(); m.render()
+  assert.equal(m.card.inert, false); assert.equal(m.state.draft, plain); assert.equal(h.writes, 0)
   await m.tree.children[1].children.find(c => c?.tag === 'button').props.onClick(); m.render(); await m.open()
   m.state = { ...m.state, draftRev: 2 }; h.next({ state: 'ready', text: 'external' }); await h.tick(); m.render(); assert.equal(h.row.state, 'ready'); assert.equal(h.writes, 0)
   const fresh = harness(); fresh.reloadReceipt(h.row); const remount = fresh.mount('origin', 'external'); await settle(); remount.render()
