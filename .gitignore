@@ -3,6 +3,7 @@ node_modules/
 /.local/
 /.pack-cache/
 /.dsh-ops/
+/.mnemon/
 *.log
 __pycache__/
 *.pyc
