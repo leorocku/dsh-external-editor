@@ -7,7 +7,7 @@
     sessions: import('@deepseek-ai/dsh-api-session-controller/client').ISessions
   }
   type Store = import('@deepseek-ai/dsh-client-ui-conversation/client').ConversationStoreState
-  type ButtonProps = Pick<import('@deepseek-ai/dsh-client-ui-slots').PropsRuntime<'conversation.input.right'>, 'useInput' | 'inputActions' | 'sessionId' | 'useSessionStatus'> & {
+  type ButtonProps = Pick<import('@deepseek-ai/dsh-client-ui-slots').PropsRuntime<'conversation.input.right'>, 'useInput' | 'inputActions' | 'sessionId'> & {
     useStore?: import('@deepseek-ai/dsh-client-store').SnapshotSelectorHook<Store>
   }
   type Actions = ButtonProps['inputActions']
@@ -154,7 +154,11 @@
       const { sessionId: s, inputActions: actions } = props, r = get(s), button = R.useRef<HTMLButtonElement>(null), mount = R.useRef<Mount | null>(null)
       const semantic = props.useStore?.(selectDraft), state = props.useInput(v => v)
       observe(r)
-      const pending = props.useSessionStatus(snapshot => !!snapshot.get(s)?.pendingInteraction)
+      const pendingInteractions = ctx.uiSession.pendingInteractions
+      const pending = R.useSyncExternalStore(
+        R.useCallback((fn: () => void) => pendingInteractions.subscribe(fn), []),
+        () => !!pendingInteractions.getSnapshot().get(s),
+      )
       const editing = !closed && r.row?.state === 'editing'
       R.useLayoutEffect(() => {
         const card = button.current?.closest<HTMLElement>('[data-composer-card]')

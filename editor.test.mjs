@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { createEditor, editorRoute, preflight, readCudaDraft, windowGeometry } from './editor.js'
+import { apply } from './index.js'
 
 test('native whole-window receipt: never guess missing, ambiguous or discarded text', async t => {
   const settings = await mkdtemp(join(tmpdir(), 'dsh-native-test-'))
@@ -239,4 +240,37 @@ test('launch restores the rectangle before spawning and remembers only a clean e
     else await assert.rejects(result, /异常退出/)
     assert.equal(await readFile(file, 'utf8'), rect)
   }
+})
+
+test('host reads the session directory through a disposed observation instead of inspectSession', async () => {
+  const missing = `C:\\__dsh_external_editor_missing_${randomUUID()}__`
+  let route, observed = 0, disposed = 0
+  const ctx = {
+    sessionQuery: {
+      async observeSession(id) {
+        assert.equal(id, 'test')
+        observed++
+        return {
+          projections: { values: { workingDirectory: missing, title: '项目/计划' } },
+          [Symbol.dispose]() { disposed++ },
+        }
+      },
+    },
+    workingDirectory: { defaultDirectory: 'C:\\__dsh_external_editor_default__' },
+    connection: { allowsRemoteAuthorities: false, fetch: { register(spec) { route = spec } } },
+    webServer: { getOrigin: () => 'http://127.0.0.1:1489' },
+  }
+  apply(ctx, {})
+  const origin = 'http://127.0.0.1:1489'
+  const reply = await route.fetch(new Request('http://dsh.internal/api/external-editor', {
+    method: 'POST',
+    headers: { origin, host: '127.0.0.1:1489', 'x-dsh-external-editor': '1', 'content-type': 'application/json' },
+    body: JSON.stringify({ ...input, sessionId: 'test', id: randomUUID(), base: '', revision: 0 }),
+  }))
+  const data = await reply.json()
+  assert.equal(reply.status, 400)
+  assert.doesNotMatch(data.error, /无法读取原会话的工作目录/)
+  assert.match(data.error, /外部编辑只支持 Windows|请确认原会话的工作目录存在且可访问/)
+  assert.equal(observed, 1)
+  assert.equal(disposed, 1)
 })

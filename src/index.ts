@@ -8,13 +8,24 @@ import z from '@deepseek-ai/schemastery'
 import { createEditor, preflight, editorRoute, type EditorConfig } from './editor.js'
 
 export const name = 'dsh-external-editor'
-export const inject = ['connection', 'webServer', 'sessionQuery', 'workingDirectory', 'sessionTitle']
+export const inject = ['connection', 'webServer', 'sessionQuery', 'workingDirectory']
 export const Config = z.object({
   executable: z.string().description('编辑器 .exe 的绝对路径；默认使用用户目录下的 Programs/cudatext/cudatext.exe。'),
 })
 export function apply(ctx: Context, config: EditorConfig) {
   const dispatch = createEditor({
-    workspace: id => ctx.sessionQuery.inspectSession(id, session => ({ cwd: ctx.workingDirectory.get(session), title: ctx.sessionTitle.get(session)?.title })),
+    workspace: async id => {
+      const observation = await ctx.sessionQuery.observeSession(id)
+      try {
+        const values = observation.projections?.values
+        return {
+          cwd: values?.workingDirectory ?? ctx.workingDirectory.defaultDirectory,
+          title: values?.title ?? undefined,
+        }
+      } finally {
+        observation[Symbol.dispose]()
+      }
+    },
     check: cwd => preflight(config, cwd),
   })
   ctx.connection.fetch.register({ path: '/api/external-editor', methods: ['POST'], requestBody: 'buffered',

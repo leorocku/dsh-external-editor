@@ -13,7 +13,7 @@ function harness(location = { protocol: 'dsh-app:', host: 'app' }, reply, crypto
   const timers = new Map(), cleanup = [], doc = {}, calls = [], sessions = new Map()
   const react = {
     createElement(tag, props, ...children) { if (props?.ref) props.ref.current = active.button; return { tag, props, children } },
-    useRef() { return active.hooks[active.i++] ??= { current: null } }, useCallback: fn => fn, useSyncExternalStore() {},
+    useRef() { return active.hooks[active.i++] ??= { current: null } }, useCallback: fn => fn, useSyncExternalStore(_, getSnapshot) { return getSnapshot?.() },
     useEffect(fn, deps) {
       const i = active.i++, hook = active.hooks[i]
       if (hook && deps?.every((d, j) => Object.is(d, hook.deps?.[j]))) return
@@ -25,7 +25,9 @@ function harness(location = { protocol: 'dsh-app:', host: 'app' }, reply, crypto
     slots: { inject(_, f) { f() }, entries: () => [{ store: { spec: { persist: 'dsh.conversation' } } }],
       register(o, component) { assert.equal(o.name, 'conversation.input.right'); button = component; return () => {} } },
     sessions: { retain(s) { return { s, ready: Promise.resolve(), release() {} } } },
-    uiSession: { bindingSource: ref => ({ getSnapshot() { const m = sessions.get(ref.s); return { key: ref.s, props: { inputActions: m.actions }, hooks: { input: { getSnapshot: () => m.state } } } } }) } }
+    uiSession: { pendingInteractions: { subscribe: () => () => {}, getSnapshot() {
+      return new Map([...sessions].filter(([, m]) => m.pending).map(([id]) => [id, { pendingInteraction: true }]))
+    } }, bindingSource: ref => ({ getSnapshot() { const m = sessions.get(ref.s); return { key: ref.s, props: { inputActions: m.actions }, hooks: { input: { getSnapshot: () => m.state } } } } }) } }
   vm.runInNewContext(code, { window: { location, __ModuleLoader__: { load: bundle => bundle.factory(() => react).apply(ctx) } },
     document: doc, getComputedStyle: () => ({ borderRadius: '16px' }), TextEncoder, crypto, setInterval(fn) { timers.set(++id, fn); return id }, clearInterval: i => timers.delete(i),
     async fetch(_, opts) { assert.equal(opts.headers['X-DSH-External-Editor'], location.protocol === 'http:' ? '1' : 'desktop'); const x = JSON.parse(opts.body); calls.push(x.op)
@@ -49,7 +51,7 @@ function harness(location = { protocol: 'dsh-app:', host: 'app' }, reply, crypto
       after(mask) { assert.ok(!m.mask); m.mask = mask } }
     m.button = { isConnected: true, closest: sel => sel === '[data-composer-card]' ? m.card : container }
     m.field = { isContentEditable: true, contains: target => target === m.field, querySelector: () => null, getClientRects: () => [1], closest: sel => sel.includes('conversation-session') ? container : m.field }
-    m.render = () => { active = m; m.i = 0; m.tree = button({ sessionId: s, inputActions: m.actions, useSessionStatus: f => f(new Map([[s, { pendingInteraction: m.pending }]])), useInput: f => f(m.state), useStore: f => f({ draft: m.semantic }) }); m.effects.splice(0).forEach(f => f()) }
+    m.render = () => { active = m; m.i = 0; m.tree = button({ sessionId: s, inputActions: m.actions, useInput: f => f(m.state), useStore: f => f({ draft: m.semantic }) }); m.effects.splice(0).forEach(f => f()) }
     m.unmount = () => { m.button.isConnected = false; m.hooks.forEach(h => h.release?.()); m.hooks = [] }
     m.open = () => m.tree.children[0].props.onClick()
     m.notice = () => m.tree.children[1]?.children?.flatMap(c => typeof c === 'string' ? [c] : c?.children ?? []).join(' ') ?? ''
