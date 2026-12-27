@@ -9,7 +9,7 @@
 | 等待 | [启动参数][argv]在 Windows 上用 `cmd.exe /d /s /c`，在其他平台用 `sh -c`；把临时文件路径传给配置的命令，**不自动加 `--wait`**。[进程启动与等待][wait]继承终端的标准输入输出和错误输出，返回 `child.exited`；不监听窗口、标签或文件保存。 |
 | 回填 | [临时文件处理][file]先写入草稿，等退出码为 `0` 才读取一次磁盘正文；默认移除一个末尾 `\n`，非零返回 `null`，最后尝试删除临时文件。[输入控制器][input]仅对非 `null` 结果执行 `composer.setText(result)`：空字符串会清空草稿；非零退出不会回填，抛错则提示。 |
 
-**对本项目的意义：** 如果 GUI 启动器把文件交给已有窗口就以 `0` 退出，按上述代码，omp 此时就会读文件并尝试删除它，即使用户还在编辑。只有配置的命令本身等到本轮文件关闭才退出，进程退出才可代作关闭信号；保存但不退出，不会触发 omp 回填。[ADR 0003](../adr/0003-return-draft-on-save.md) 要求每次保存都同步、仅在可靠确认关闭后再取回，已取代 [ADR 0001](../adr/0001-native-window-receipt.md) 的仅关窗取回规则。因此可借鉴 omp 的“回填不发送”，不能拿它的退出码代替本项目的关闭确认，也不能省略 [ADR 0002](../adr/0002-confirm-origin-before-refill.md) 对原对话和草稿版本的校验。
+**对本项目的意义：** 如果 GUI 启动器把文件交给已有窗口就以 `0` 退出，按上述代码，omp 此时就会读文件并尝试删除它，即使用户还在编辑。只有配置的命令本身等到本轮外部编辑窗口关闭才退出，进程退出才可代作关闭信号；保存但不退出，不会触发 omp 回填。[ADR 0003《定规则》](../adr/0003-set-the-rules.md) 要求每次实际保存都同步，正常关窗时再读一次草稿文件，已取代 [ADR 0001](../adr/0001-native-window-receipt.md) 的仅关窗取回规则。因此可借鉴 omp 的“回填不发送”，不能拿它的退出码代替本项目的关闭确认，也不能省略 [ADR 0002](../adr/0002-confirm-origin-before-refill.md) 对原对话和草稿版本的校验。
 
 [key]: https://github.com/can1357/oh-my-pi/blob/ef465a626f142ab7c31f812dae4a510193e31a6c/packages/coding-agent/src/config/keybindings/app-keybindings.ts#L163-L166
 [dispatch]: https://github.com/can1357/oh-my-pi/blob/ef465a626f142ab7c31f812dae4a510193e31a6c/packages/coding-agent/src/modes/controllers/input-controller.ts#L942-L946
