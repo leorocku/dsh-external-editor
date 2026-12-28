@@ -40,3 +40,22 @@ Windows 11 Pro 10.0.26300，DSH 0.3.0-rc.5。`C:\Program Files\cudatext\cudatext
 - [1.242.1.5](https://github.com/Alexey-T/CudaText/blob/4e9f708338b9de11382794e7ea3d3f640e5d1c2a/app/formmain.pas#L3916-L3926) 和[核查时的上游 HEAD](https://github.com/Alexey-T/CudaText/blob/6d376736ecc1c5f85a74ccd891c388ac99fe3852/app/formmain.pas#L3935-L3944) 仍保留相同判断。仅核查源码，未安装、实测新版。
 - [关窗前事件](https://github.com/Alexey-T/CudaText/blob/c72e7fa2634ab6f9015c2b7274bea99bfb291864/app/formmain.pas#L3534-L3549)可供自动保存插件使用，但本机 `py` 目录未找到相应的 `on_close_pre` 或 `on_exit_pre` 实现。不能要求用户另装插件，也不能以关闭标签代替关闭整窗。
 - 在已核查的[启动选项](https://github.com/Alexey-T/CudaText/blob/c72e7fa2634ab6f9015c2b7274bea99bfb291864/app/formmain_commandline.inc#L26-L74)中未找到只为本轮强制提示或保存到指定文件的参数。若上游改为弹出保存对话框，应重新实测保存、放弃和取消。
+
+## 阶段五：2026-12-28 验收记录
+
+本机原生准入指纹 SHA-256：`C927F5FFE64B3E3A5F502B3DFB2BC371654E5FFF14D27AD1A86008EEA26E1744`。指纹只识别可执行文件，不能证明任意用户配置或未来版本都兼容。上游源码分析只解释行为，不计入桌面通过数。
+
+**新 Host + 原生窗口**：`node native-acceptance.mjs clean` 实际启动 `Gate-clean_261228_082505.md`，PID 8172 / HWND 658776，确认已绑定；桌面工具关闭该窗，Host 最终读取 `A` 并确认清理。其余交互脚本未执行。阶段一人工按键和并发实测不是新 Host 的自动回填证明。
+
+**DSH Desktop + 新插件：AC01–AC13 全部未验证。** 未替换在用插件。以下为[工单](https://github.com/leorocku/dsh-external-editor/issues/4)各例已有旁证，不能据此判定端到端通过。实测须逐例核对原输入框全文、锁定、消息数及其他对话；初始稿 `A`。
+
+| 编号 | 已有旁证及仍需实测的重点 |
+|---|---|
+| AC01、AC02 | 原生 AB、ABC 落盘及离线连续回填通过；需验证真实输入框保持只读、禁止发送。 |
+| AC03、AC04 | 原生无提示模式关窗；需验证保存 AB 后追加 C 仍为 AB、从未保存仍为 A，关窗后解锁。仅弹窗选项不适用。 |
+| AC05、AC06 | 原生清空、离线空正文和末次保存通过；需验证真实清空和快速连存即关窗，无重复写入。 |
+| AC07、AC08 | 离线异常退出、读取重试与恢复文件通过；需验证真实异常提示、解锁及文件保留。 |
+| AC09 | 原生同名逆序关闭和日常窗共存分开验证；需两同名对话同秒启动且日常窗在场。 |
+| AC10 | 离线验证刷新、版本冲突、复制、两种确认和确认期间变化；需验证真实卡片位置、权限与剪贴板。 |
+| AC11、AC12 | 新 Host 不改稿关窗及离线不可用保护通过；需验证 Desktop 原稿、错误提示和入口。 |
+| AC13 | 原生个人环境对照及离线命名通过；需验证有标题、无标题两种真实启动和文件名稳定性。 |
