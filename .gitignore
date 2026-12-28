@@ -1,4 +1,5 @@
 # 本机开发环境、依赖和工具缓存
+/.idea/
 node_modules/
 /.local/
 /.pack-cache/
