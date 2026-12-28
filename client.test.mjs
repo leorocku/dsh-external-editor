@@ -48,7 +48,7 @@ function harness(location = { protocol: 'dsh-app:', host: 'app' }, reply, crypto
     } }
     const container = { getAttribute: () => s, querySelector: () => m.field }
     m.card = { inert: false, style: { getPropertyValue(k) { return this[k] ?? '' }, setProperty(k, v) { this[k] = v } },
-      ownerDocument: { createElement() { return { style: {}, setAttribute(k, v) { this[k] = v }, remove() { m.mask = null } } } },
+      ownerDocument: { createElement() { return { style: {}, append(...children) { this.children = children }, setAttribute(k, v) { this[k] = v }, remove() { m.mask = null } } } },
       after(mask) { assert.ok(!m.mask); m.mask = mask } }
     m.button = { isConnected: true, closest: sel => sel === '[data-composer-card]' ? m.card : container }
     m.field = { isContentEditable: true, contains: target => target === m.field, querySelector: () => null, getClientRects: () => [1], closest: sel => sel.includes('conversation-session') ? container : m.field }
@@ -70,8 +70,8 @@ test('focused shortcut, ordinary Markdown, origin-only lock; close while unmount
   h.doc.activeElement = other.field; assert.equal(resolve().status, 'pass'); h.doc.activeElement = origin.field
   assert.equal(resolve().status, 'handled'); await resolve().run(); assert.equal(h.row.base, '> ordinary Markdown')
   origin.render(); other.render(); assert.ok(origin.card.inert); assert.equal(other.card.inert, false)
-  assert.equal(origin.mask.role, 'status'); assert.match(origin.mask.textContent, /保存.*回填.*关闭.*解锁/)
-  assert.equal(origin.mask.style.borderRadius, '16px'); assert.doesNotMatch(origin.mask.textContent,/无需保存/)
+  assert.equal(origin.mask.children[1].role, 'status'); assert.match(origin.mask.children[1].textContent, /保存.*回填.*关闭.*解锁/)
+  assert.equal(origin.mask.style.borderRadius, '16px'); assert.doesNotMatch(origin.mask.children[1].textContent,/无需保存/)
   for (const handle of [origin.mask.ondragover, origin.mask.ondrop]) {
     const event = { preventDefault() { this.prevented = true }, stopPropagation() { this.stopped = true } }; handle(event); assert.ok(event.prevented && event.stopped)
   }
@@ -86,10 +86,23 @@ test('saved versions replace only the original draft while locked; close never r
   const h = harness(), m = h.mount('origin','A'); await settle(); await m.open(); m.render()
   for (const text of ['AB','ABC','']) {
     h.next({ text }); await h.tick(); m.render(); await settle(); m.render()
-    assert.equal(m.state.draft,text); assert.ok(m.card.inert); assert.equal(h.row.state,'editing')
+    assert.equal(m.state.draft,text); assert.equal(m.mask.children[0].textContent,text); assert.ok(m.card.inert); assert.equal(h.row.state,'editing')
   }
   h.next({ state:'ready',text:'' }); await h.tick(); m.render(); await settle()
-  assert.equal(h.row,null); assert.equal(h.writes,3); assert.equal(m.card.inert,false); h.stop()
+  assert.doesNotMatch(m.notice(), /未自动回填/); assert.equal(h.row,null); assert.equal(h.writes,3); assert.equal(m.card.inert,false); h.stop()
+})
+
+test('an invalid intermediate save does not prevent a later valid refill', async () => {
+  const h = harness(), m = h.mount('origin','A'); await settle(); await m.open(); m.render()
+  h.next({text:'\ufffc'}); await h.tick(); m.render(); assert.equal(h.writes,0)
+  h.next({text:'AB'}); await h.tick(); m.render(); assert.equal(m.state.draft,'AB'); h.stop()
+})
+
+test('startup retries a transient outage and restores lock without overwriting after reload', async () => {
+  let offline = true
+  const h = harness(undefined, () => { if (offline) throw Error(); return json({sessionId:'origin',state:'editing',id:'old',base:'A',revision:0,text:'AB'}) })
+  const m = h.mount('origin','A'); await settle(); offline = false; await h.tick(); m.render()
+  assert.ok(m.card.inert); assert.equal(h.writes,0); h.stop()
 })
 
 test('missing status cannot unlock; confirmed crash keeps the last successful refill', async () => {

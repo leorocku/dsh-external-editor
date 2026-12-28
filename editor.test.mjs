@@ -126,6 +126,19 @@ test('launch uses only verified flags and the session cwd; early exit is not a w
   assert.deepEqual(await readdir(temp), [])
 })
 
+test('failed window binding keeps the session reserved until the orphan exits, without locking input', async t => {
+  const temp = await tempDir(t), child = new childProcess.ChildProcess()
+  child.pid = 1234
+  t.mock.method(childProcess, 'spawn', () => child)
+  t.mock.method(childProcess, 'execFile', (_,args,opts,cb) => cb(new Error('timeout'),''))
+  syncBuiltinESMExports(); t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  const dispatch = createEditor({temp,workspace:()=>({cwd:temp}),check:()=> 'checked.exe'})
+  await assert.rejects(dispatch(input),/窗口/); assert.equal(await dispatch(status),null)
+  await assert.rejects(dispatch({...input,id:randomUUID()}), /仍在运行/)
+  child.emit('close',0); await wait(0)
+  await assert.rejects(dispatch(input),/无法确认/)
+})
+
 test('simultaneous open and status wait for one check, one draft and one receipt', async t => {
   const temp = await tempDir(t), gate = Promise.withResolvers(), started = Promise.withResolvers(), receipt = Promise.withResolvers()
   let checks = 0, launches = 0

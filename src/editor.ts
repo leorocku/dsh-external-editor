@@ -9,7 +9,9 @@ import type { EditorReceipt } from './protocol.js'
 
 const LIMIT = 1024 * 1024
 const uuid = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i
-class EditorError extends Error {}
+class EditorError extends Error {
+  constructor(message: string, readonly unbound?: Promise<boolean>) { super(message) }
+}
 function bad(message: string): never { throw new EditorError(message) }
 const localDrive = (path: unknown): path is string => typeof path === 'string' && /^[A-Za-z]:[\\/]/.test(path)
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -93,7 +95,9 @@ export async function launchEditor(exe: string, cwd: string, draft: string) {
       if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle.Contains($env:EDITOR_DRAFT)) { 'OK'; break }
       Start-Sleep -Milliseconds 60
     }
-  `, { EDITOR_PID: String(child.pid), EDITOR_DRAFT: basename(draft) })) bad('无法确认 CudaText 独立窗口；请检查启动权限和草稿标签，关闭残留测试窗口后再试。')
+  `, { EDITOR_PID: String(child.pid), EDITOR_DRAFT: basename(draft) })) {
+    throw new EditorError(`无法确认 CudaText 独立窗口；请检查权限，关闭本轮残留窗口后再试。草稿位于系统临时目录的 ${basename(dirname(draft))}。`, closed)
+  }
   return { closed }
 }
 
@@ -134,11 +138,15 @@ function filename(title: string | undefined, date = new Date()) {
 export function createEditor(options: EditorOptions) {
   const { workspace, temp = tmpdir() } = options
   const rows = new Map<SessionId, Row>()
+  const unbound = new Set<SessionId>()
   async function refresh(row: Row) {
     if (!row.draft || row.closing || row.view.state !== 'editing') return
     if (row.reading) return row.reading
     const path = row.draft
     row.reading = (async () => {
+      if (row.owned && sameFile(row.owned, await privateFile(path))) return
+      // Let in-place truncation settle; a real zero-byte save is still valid.
+      await wait(40)
       const saved = await savedDraft(path)
       if (!row.closing && row.owned && !sameFile(row.owned, saved.info)) {
         row.owned = saved.info
@@ -192,7 +200,8 @@ export function createEditor(options: EditorOptions) {
       if (row.view.id === id && row.view.base === base && row.view.revision === revision) return row.pending ?? row.view
       bad('此对话已有一个外部编辑请求。')
     }
-    if (rows.size >= 32) bad('已有 32 个未完成的外部编辑请求，请先返回原会话处理结果。')
+    if (unbound.has(sessionId)) bad('上次启动的 CudaText 仍在运行，请先关闭该草稿窗口。')
+    if (rows.size + unbound.size >= 32) bad('已有 32 个未完成的外部编辑请求，请先返回原会话处理结果。')
     const next: Row = { view: { sessionId, id, base, revision, state: 'editing' } }
     rows.set(sessionId, next) // Reserve before the first await: a double-click cannot open two windows.
     next.pending = (async () => {
@@ -215,6 +224,10 @@ export function createEditor(options: EditorOptions) {
         return next.view
       } catch (err) {
         rows.delete(sessionId)
+        if (err instanceof EditorError && err.unbound) {
+          unbound.add(sessionId)
+          void err.unbound.then(() => unbound.delete(sessionId))
+        }
         if (err instanceof EditorError) throw err
         bad('无法读取原会话的工作目录；请重新打开原对话并检查目录。')
       } finally { delete next.pending }

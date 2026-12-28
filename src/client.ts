@@ -59,17 +59,23 @@
       card.style.setProperty('anchor-name', previousAnchor && previousAnchor !== 'none' ? `${previousAnchor}, ${anchor}` : anchor)
       return () => card.style.setProperty('anchor-name', previousAnchor)
     }
-    function coverComposer(card: HTMLElement, anchor: string) {
+    function coverComposer(card: HTMLElement, anchor: string, preview: { current: HTMLElement | null }) {
       const mask = card.ownerDocument.createElement('div'), wasInert = card.inert
       const release = anchorCard(card, anchor)
-      mask.style.cssText = `position:absolute;position-anchor:${anchor};inset:anchor(top) anchor(right) anchor(bottom) anchor(left);z-index:2;box-sizing:border-box;display:grid;align-items:end;justify-items:center;padding:4px 12px;background:linear-gradient(transparent calc(100% - 42px),Canvas calc(100% - 40px));color:CanvasText;text-align:center;white-space:normal;overflow-wrap:anywhere;`
+      mask.style.cssText = `position:absolute;position-anchor:${anchor};inset:anchor(top) anchor(right) anchor(bottom) anchor(left);z-index:2;box-sizing:border-box;display:grid;grid-template-rows:minmax(2em,1fr) auto;overflow:auto;padding:6px 12px;background:Canvas;color:CanvasText;white-space:normal;overflow-wrap:anywhere;`
       mask.style.borderRadius = getComputedStyle(card).borderRadius
-      mask.setAttribute('role', 'status')
-      mask.textContent = 'Ctrl+S 保存即回填，关闭整个窗口后解锁。未保存的修改可能丢失。'
+      const text = card.ownerDocument.createElement('div'), hint = card.ownerDocument.createElement('div')
+      text.style.cssText = 'overflow:auto;white-space:pre-wrap;user-select:text;'
+      text.tabIndex = 0
+      text.setAttribute('role', 'region'); text.setAttribute('aria-label', '当前对话草稿（只读）')
+      preview.current = text
+      hint.setAttribute('role', 'status')
+      hint.textContent = 'Ctrl+S 保存即回填，关闭整个窗口后解锁。未保存的修改可能丢失。'
+      mask.append(text, hint)
       mask.ondragover = mask.ondrop = event => { event.preventDefault(); event.stopPropagation() }
       card.after(mask)
       card.inert = true
-      return () => { mask.remove(); card.inert = wasInert; release() }
+      return () => { preview.current = null; mask.remove(); card.inert = wasInert; release() }
     }
     function receive(r: Row, row: Receipt | null) {
       if (closed) return
@@ -91,7 +97,9 @@
       if (r.busy) return
       const version = r.version
       try { const row = await request('status', r.s); if (!r.busy && r.version === version) receive(r, row) }
-      catch { /* Report availability errors only on user action. */ }
+      catch (err) {
+        if (!closed && !r.busy && r.version === version && !(record(err) && err.denied)) watch(r, true)
+      }
     }
     async function poll(r: Row, explicit = false) {
       if (closed || r.busy) return
@@ -158,7 +166,10 @@
           if (r.row !== row || current.draft !== state.draft || current.draftRev !== state.draftRev) blocked('确认期间原稿已变化，请重新确认。')
         }
         if (!manual && (!origin || origin.id !== row.id || origin.base !== row.base || origin.revision !== row.revision || state.draft !== origin.expected || state.draftRev !== origin.rev)) blocked('原草稿已经变化。')
-        if (reserved.test(row.text)) blocked('外部结果含输入框会移除的保留字符；请复制结果另存。')
+        if (reserved.test(row.text)) {
+          if (row.state === 'editing') return
+          blocked('外部结果含输入框会移除的保留字符；请复制结果另存。')
+        }
         if (state.draft !== row.text) {
           if (!m.actions.insertText(row.text, { start: 0, end: state.draft.length, draftRev: state.draftRev })) blocked('回填时原草稿已改变。')
           const next: unknown = m.source.getSnapshot().hooks.input?.getSnapshot()
@@ -179,14 +190,18 @@
         () => !!pendingInteractions.getSnapshot().get(s),
       )
       const editing = !closed && r.row?.state === 'editing'
-      const anchor = R.useRef('')
+      const anchor = R.useRef(''), preview = R.useRef<HTMLElement | null>(null)
       if (!anchor.current) anchor.current = `--external-editor-${++anchorId}`
-      const row = r.row, ready = row?.state === 'ready', error = row?.state === 'error'
+      const row = r.row, error = row?.state === 'error'
+      const ready = row?.state === 'ready' && (r.tried || r.origin?.actions !== actions || r.confirmed && !r.busy)
       R.useLayoutEffect(() => {
         const card = button.current?.closest<HTMLElement>('[data-composer-card]')
-        if (editing && !pending && card) return coverComposer(card, anchor.current)
+        if (editing && !pending && card) return coverComposer(card, anchor.current, preview)
         if (ready && card) return anchorCard(card, anchor.current)
       }, [s, editing, pending, ready])
+      R.useLayoutEffect(() => {
+        if (preview.current) preview.current.textContent = state?.draft ?? ''
+      }, [s, editing, pending, state?.draft])
       R.useLayoutEffect(() => {
         const ref = ctx.sessions.retain(s, { source: key }); void ref.ready.catch(() => {})
         const m: Mount = { s, actions, source: ctx.uiSession.bindingSource(ref), button: button.current, row: r }
@@ -197,7 +212,7 @@
       R.useEffect(() => { void restore(r) }, [r])
       R.useEffect(() => { if (mount.current) applyResult(mount.current, false) }, [r, r.version, actions, semantic, state])
       const b = (label: string, run: () => void) => h('button', { type: 'button', onClick: run }, label)
-      return h('div', { style: { position: 'relative' } }, h('button', { type: 'button', ref: button, title: '在外部编辑器中编辑草稿 (Ctrl+G)', 'aria-label': '外部编辑草稿',
+      return h('div', { style: { position: 'relative' } }, h('button', { type: 'button', ref: button, title: window.location.protocol === 'dsh-app:' ? '在外部编辑器中编辑草稿 (Ctrl+G)' : '在外部编辑器中编辑草稿', 'aria-label': '外部编辑草稿',
         disabled: !!row || !!r.busy, onClick: () => open(mount.current) }, '外部编辑'),
         (r.note || ready || error) && h('div', { role: 'status', style: { position: 'absolute', bottom: ready ? `anchor(${anchor.current} top, 100%)` : '100%', right: ready ? `anchor(${anchor.current} right, 0px)` : 0, zIndex: 2, width: ready ? `anchor-size(${anchor.current} width, 70vw)` : 'min(28rem, 70vw)', boxSizing: 'border-box', padding: 12, borderRadius: 12, background: 'Canvas', color: 'CanvasText', border: '1px solid', whiteSpace: 'normal' } },
           error ? row.error : ready ? (r.confirmed ? '回填确认待重试。' : '外部草稿未自动回填') : null,
