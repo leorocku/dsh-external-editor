@@ -4,7 +4,7 @@ export type EditorReceipt = {
   base: string
   revision: number
 } & (
-  | { state: 'editing' }
+  | { state: 'editing'; text?: string }
   | { state: 'ready'; text: string }
   | { state: 'error'; error: string }
 )

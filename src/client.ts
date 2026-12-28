@@ -14,7 +14,7 @@
   interface Row {
     s: string; listeners: Set<() => void>; version: number; row: Receipt | null
     busy?: boolean; note?: string; tried?: boolean; confirmed?: boolean; timer?: ReturnType<typeof setInterval>
-    origin?: { ref: import('@deepseek-ai/dsh-api-session-controller/client').SessionReference; id: string; actions: Actions }
+    origin?: { ref: import('@deepseek-ai/dsh-api-session-controller/client').SessionReference; id: string; actions: Actions; base: string; revision: number; expected: string; rev: number }
   }
   interface Mount {
     s: ButtonProps['sessionId']; row: Row; actions: Actions; source: ReturnType<Context['uiSession']['bindingSource']>; button: HTMLButtonElement | null
@@ -25,7 +25,7 @@
   function record(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === 'object' }
   function receipt(value: unknown, sessionId: string): value is Receipt {
     return record(value) && value.sessionId === sessionId && typeof value.id === 'string' && typeof value.base === 'string'
-      && Number.isSafeInteger(value.revision) && (value.state === 'editing' || (value.state === 'ready' && typeof value.text === 'string')
+      && Number.isSafeInteger(value.revision) && ((value.state === 'editing' && (value.text === undefined || typeof value.text === 'string')) || (value.state === 'ready' && typeof value.text === 'string')
         || (value.state === 'error' && typeof value.error === 'string'))
   }
   const reserved = /[\uE100-\uE11D\uFFFC]/u
@@ -54,28 +54,35 @@
     function forgetOrigin(r: Row) { r.origin?.ref.release(); r.origin = undefined }
     function observe(r: Row) { R.useSyncExternalStore(R.useCallback((fn: () => void) => { r.listeners.add(fn); return () => r.listeners.delete(fn) }, [r]), () => r.version) }
     let anchorId = 0
-    function coverComposer(card: HTMLElement) {
-      // Keep the status outside the inert subtree; anchor it to the real card as it resizes.
-      const mask = card.ownerDocument.createElement('div'), anchor = `--external-editor-${++anchorId}`
-      const wasInert = card.inert, previousAnchor = card.style.getPropertyValue('anchor-name')
+    function anchorCard(card: HTMLElement, anchor: string) {
+      const previousAnchor = card.style.getPropertyValue('anchor-name')
       card.style.setProperty('anchor-name', previousAnchor && previousAnchor !== 'none' ? `${previousAnchor}, ${anchor}` : anchor)
-      mask.style.cssText = `position:absolute;position-anchor:${anchor};inset:anchor(top) anchor(right) anchor(bottom) anchor(left);z-index:2;box-sizing:border-box;display:grid;place-items:center;padding:4px 12px;background:rgb(0 0 0 / 70%);color:white;text-align:center;white-space:normal;overflow-wrap:anywhere;`
+      return () => card.style.setProperty('anchor-name', previousAnchor)
+    }
+    function coverComposer(card: HTMLElement, anchor: string) {
+      const mask = card.ownerDocument.createElement('div'), wasInert = card.inert
+      const release = anchorCard(card, anchor)
+      mask.style.cssText = `position:absolute;position-anchor:${anchor};inset:anchor(top) anchor(right) anchor(bottom) anchor(left);z-index:2;box-sizing:border-box;display:grid;align-items:end;justify-items:center;padding:4px 12px;background:linear-gradient(transparent calc(100% - 42px),Canvas calc(100% - 40px));color:CanvasText;text-align:center;white-space:normal;overflow-wrap:anywhere;`
       mask.style.borderRadius = getComputedStyle(card).borderRadius
       mask.setAttribute('role', 'status')
-      mask.textContent = '正在外部编辑器中编辑。请只编辑当前草稿，完成后直接关闭整个外部编辑器窗口，无需保存。'
+      mask.textContent = 'Ctrl+S 保存即回填，关闭整个窗口后解锁。未保存的修改可能丢失。'
       mask.ondragover = mask.ondrop = event => { event.preventDefault(); event.stopPropagation() }
       card.after(mask)
       card.inert = true
-      return () => { mask.remove(); card.inert = wasInert; card.style.setProperty('anchor-name', previousAnchor) }
+      return () => { mask.remove(); card.inert = wasInert; release() }
     }
     function receive(r: Row, row: Receipt | null) {
       if (closed) return
+      if (r.row?.state === 'editing' && (!row || row.id !== r.row.id || row.base !== r.row.base || row.revision !== r.row.revision)) {
+        report(r, '无法确认本轮窗口已关闭，正在重试。')
+        return
+      }
       if (row?.id !== r.origin?.id) forgetOrigin(r)
       if (r.row?.id !== row?.id) { r.tried = false; r.confirmed = false }
       r.row = row; r.note = ''; watch(r, row?.state === 'editing'); emit(r)
     }
     function watch(r: Row, on: boolean) {
-      if (on && !r.timer) r.timer = setInterval(() => { void poll(r) }, 1200)
+      if (on && !r.timer) r.timer = setInterval(() => { void poll(r) }, 350)
       if (!on && r.timer) { clearInterval(r.timer); r.timer = undefined }
     }
     function report(r: Row, err: unknown) { if (!closed) { r.note = String(record(err) && err.message || err); emit(r) } }
@@ -115,7 +122,7 @@
         if (!globalThis.crypto?.randomUUID) blocked(`当前页面不能安全打开外部编辑器。${reconnect}`)
         const id = crypto.randomUUID(), ref = ctx.sessions.retain(m.s, { source: key })
         void ref.ready.catch(() => {})
-        r.origin = { ref, id, actions: m.actions }; r.busy = true; r.note = ''; emit(r)
+        r.origin = { ref, id, actions: m.actions, base, revision, expected: base, rev: revision }; r.busy = true; r.note = ''; emit(r)
         try { receive(r, await request('open', m.s, { id, base, revision })) }
         catch (e) {
           if (record(e) && e.denied) { forgetOrigin(r); throw e }
@@ -133,22 +140,34 @@
         if (r.row?.id === id) report(r, e)
       } finally { r.busy = false; if (!closed) emit(r) }
     }
+    async function copy(r: Row, text: string) {
+      try { await navigator.clipboard.writeText(text) }
+      catch { report(r, '无法访问剪贴板，请选中下方正文手动复制。') }
+    }
     function applyResult(m: Mount | null, manual: boolean) {
       if (closed || !m) return
       const r = m.row, row = r.row
-      if (!row || row.state !== 'ready' || r.busy || r.confirmed || (!manual && r.tried)) return
-      if (!manual && r.origin?.actions !== m.actions) return
+      if (!row || row.state === 'error' || row.text === undefined || r.busy || r.confirmed || (!manual && r.tried)) return
+      const origin = r.origin
+      if (!manual && origin?.actions !== m.actions) return
       try {
         const state = snap(m)
-        if (!manual && (r.origin?.id !== row.id || state.draft !== row.base || state.draftRev !== row.revision)) blocked('原草稿已经变化。')
+        if (manual) {
+          if (row.state !== 'ready' || !window.confirm('使用外部草稿替换当前输入内容？不会发送消息。')) return
+          const current = snap(m)
+          if (r.row !== row || current.draft !== state.draft || current.draftRev !== state.draftRev) blocked('确认期间原稿已变化，请重新确认。')
+        }
+        if (!manual && (!origin || origin.id !== row.id || origin.base !== row.base || origin.revision !== row.revision || state.draft !== origin.expected || state.draftRev !== origin.rev)) blocked('原草稿已经变化。')
         if (reserved.test(row.text)) blocked('外部结果含输入框会移除的保留字符；请复制结果另存。')
-        r.tried = true
-        if (state.draft !== row.text && !m.actions.insertText(row.text, { start: 0, end: state.draft.length, draftRev: state.draftRev })) blocked('回填时原草稿已改变。')
-        const next: unknown = m.source.getSnapshot().hooks.input?.getSnapshot()
-        if (!record(next) || next.draft !== row.text) blocked('无法确认输入框已完整回填；保留外部结果。')
-        m.actions.persistDraft()
-        void ack(r)
-      } catch (e) { r.tried = true; report(r, e) }
+        if (state.draft !== row.text) {
+          if (!m.actions.insertText(row.text, { start: 0, end: state.draft.length, draftRev: state.draftRev })) blocked('回填时原草稿已改变。')
+          const next: unknown = m.source.getSnapshot().hooks.input?.getSnapshot()
+          if (!record(next) || next.draft !== row.text || typeof next.draftRev !== 'number') blocked('无法确认输入框已完整回填；保留外部结果。')
+          if (origin) { origin.expected = row.text; origin.rev = next.draftRev }
+          m.actions.persistDraft()
+        }
+        if (row.state === 'ready') void ack(r)
+      } catch (e) { r.tried = true; if (row.state === 'ready') report(r, e) }
     }
     function Button(props: ButtonProps) {
       const { sessionId: s, inputActions: actions } = props, r = get(s), button = R.useRef<HTMLButtonElement>(null), mount = R.useRef<Mount | null>(null)
@@ -160,10 +179,14 @@
         () => !!pendingInteractions.getSnapshot().get(s),
       )
       const editing = !closed && r.row?.state === 'editing'
+      const anchor = R.useRef('')
+      if (!anchor.current) anchor.current = `--external-editor-${++anchorId}`
+      const row = r.row, ready = row?.state === 'ready', error = row?.state === 'error'
       R.useLayoutEffect(() => {
         const card = button.current?.closest<HTMLElement>('[data-composer-card]')
-        if (editing && !pending && card) return coverComposer(card)
-      }, [s, editing, pending])
+        if (editing && !pending && card) return coverComposer(card, anchor.current)
+        if (ready && card) return anchorCard(card, anchor.current)
+      }, [s, editing, pending, ready])
       R.useLayoutEffect(() => {
         const ref = ctx.sessions.retain(s, { source: key }); void ref.ready.catch(() => {})
         const m: Mount = { s, actions, source: ctx.uiSession.bindingSource(ref), button: button.current, row: r }
@@ -174,14 +197,17 @@
       R.useEffect(() => { void restore(r) }, [r])
       R.useEffect(() => { if (mount.current) applyResult(mount.current, false) }, [r, r.version, actions, semantic, state])
       const b = (label: string, run: () => void) => h('button', { type: 'button', onClick: run }, label)
-      const row = r.row, ready = row?.state === 'ready', error = row?.state === 'error'
       return h('div', { style: { position: 'relative' } }, h('button', { type: 'button', ref: button, title: '在外部编辑器中编辑草稿 (Ctrl+G)', 'aria-label': '外部编辑草稿',
         disabled: !!row || !!r.busy, onClick: () => open(mount.current) }, '外部编辑'),
-        (r.note || ready || error) && h('div', { role: 'status', style: { position: 'absolute', bottom: '100%', right: 0, zIndex: 2, width: 'min(28rem, 70vw)', padding: 8, background: 'Canvas', color: 'CanvasText', border: '1px solid', whiteSpace: 'normal' } },
-          error ? row.error : ready ? (r.confirmed ? '回填确认待重试。' : '外部结果已保留；未确认前不会覆盖当前草稿。') : null,
-          r.note && h('div', null, r.note), ready && !r.confirmed && h('textarea', { readOnly: true, value: row.text, 'aria-label': '外部编辑结果（可复制）', style: { width: '100%' } }),
-          ready && !r.confirmed && b('用外部结果替换当前草稿', () => applyResult(mount.current, true)),
-          (error || ready) && b(r.confirmed ? '重试确认' : ready ? '保留当前草稿并丢弃外部结果' : '知道了，保留原稿', () => ack(r)),
+        (r.note || ready || error) && h('div', { role: 'status', style: { position: 'absolute', bottom: ready ? `anchor(${anchor.current} top, 100%)` : '100%', right: ready ? `anchor(${anchor.current} right, 0px)` : 0, zIndex: 2, width: ready ? `anchor-size(${anchor.current} width, 70vw)` : 'min(28rem, 70vw)', boxSizing: 'border-box', padding: 12, borderRadius: 12, background: 'Canvas', color: 'CanvasText', border: '1px solid', whiteSpace: 'normal' } },
+          error ? row.error : ready ? (r.confirmed ? '回填确认待重试。' : '外部草稿未自动回填') : null,
+          ready && !r.confirmed && b('复制', () => copy(r, row.text)),
+          r.note && h('div', null, r.note), ready && !r.confirmed && h('textarea', { readOnly: true, rows: 4, value: row.text, 'aria-label': '外部草稿正文', style: { display: 'block', width: '100%', boxSizing: 'border-box', marginBlock: 8 } }),
+          ready && !r.confirmed && b('保留当前输入内容', () => {
+            if (window.confirm('保留当前输入内容并丢弃外部草稿？') && row === r.row) return ack(r)
+          }),
+          ready && !r.confirmed && b('使用外部草稿', () => { if (row === r.row) applyResult(mount.current, true) }),
+          (error || (ready && r.confirmed)) && b(r.confirmed ? '重试确认' : '知道了，保留当前输入内容', () => ack(r)),
           r.note && b('关闭提示', () => { r.note = ''; emit(r) })))
     }
     ctx.slots.inject('conversation.input.right', () => {

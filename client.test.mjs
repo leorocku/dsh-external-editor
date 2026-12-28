@@ -28,7 +28,8 @@ function harness(location = { protocol: 'dsh-app:', host: 'app' }, reply, crypto
     uiSession: { pendingInteractions: { subscribe: () => () => {}, getSnapshot() {
       return new Map([...sessions].filter(([, m]) => m.pending).map(([id]) => [id, { pendingInteraction: true }]))
     } }, bindingSource: ref => ({ getSnapshot() { const m = sessions.get(ref.s); return { key: ref.s, props: { inputActions: m.actions }, hooks: { input: { getSnapshot: () => m.state } } } } }) } }
-  vm.runInNewContext(code, { window: { location, __ModuleLoader__: { load: bundle => bundle.factory(() => react).apply(ctx) } },
+  vm.runInNewContext(code, { navigator: { clipboard: { async writeText(text) { doc.copied = text } } },
+    window: { location, confirm: question => doc.confirm?.(question) ?? true, __ModuleLoader__: { load: bundle => bundle.factory(() => react).apply(ctx) } },
     document: doc, getComputedStyle: () => ({ borderRadius: '16px' }), TextEncoder, crypto, setInterval(fn) { timers.set(++id, fn); return id }, clearInterval: i => timers.delete(i),
     async fetch(_, opts) { assert.equal(opts.headers['X-DSH-External-Editor'], location.protocol === 'http:' ? '1' : 'desktop'); const x = JSON.parse(opts.body); calls.push(x.op)
       assert.ok(['status', 'open', 'ack'].includes(x.op))
@@ -54,6 +55,7 @@ function harness(location = { protocol: 'dsh-app:', host: 'app' }, reply, crypto
     m.render = () => { active = m; m.i = 0; m.tree = button({ sessionId: s, inputActions: m.actions, useInput: f => f(m.state), useStore: f => f({ draft: m.semantic }) }); m.effects.splice(0).forEach(f => f()) }
     m.unmount = () => { m.button.isConnected = false; m.hooks.forEach(h => h.release?.()); m.hooks = [] }
     m.open = () => m.tree.children[0].props.onClick()
+    m.click = label => m.tree.children[1].children.find(c => c?.children?.[0] === label).props.onClick()
     m.notice = () => m.tree.children[1]?.children?.flatMap(c => typeof c === 'string' ? [c] : c?.children ?? []).join(' ') ?? ''
     m.render(); return m
   }
@@ -68,8 +70,8 @@ test('focused shortcut, ordinary Markdown, origin-only lock; close while unmount
   h.doc.activeElement = other.field; assert.equal(resolve().status, 'pass'); h.doc.activeElement = origin.field
   assert.equal(resolve().status, 'handled'); await resolve().run(); assert.equal(h.row.base, '> ordinary Markdown')
   origin.render(); other.render(); assert.ok(origin.card.inert); assert.equal(other.card.inert, false)
-  assert.equal(origin.mask.role, 'status'); assert.equal(origin.mask.textContent, '正在外部编辑器中编辑。请只编辑当前草稿，完成后直接关闭整个外部编辑器窗口，无需保存。')
-  assert.equal(origin.mask.style.borderRadius, '16px'); assert.match(origin.mask.style.cssText, /0 0 0 \/ 70%/)
+  assert.equal(origin.mask.role, 'status'); assert.match(origin.mask.textContent, /保存.*回填.*关闭.*解锁/)
+  assert.equal(origin.mask.style.borderRadius, '16px'); assert.doesNotMatch(origin.mask.textContent,/无需保存/)
   for (const handle of [origin.mask.ondragover, origin.mask.ondrop]) {
     const event = { preventDefault() { this.prevented = true }, stopPropagation() { this.stopped = true } }; handle(event); assert.ok(event.prevented && event.stopped)
   }
@@ -78,6 +80,25 @@ test('focused shortcut, ordinary Markdown, origin-only lock; close while unmount
   h.next({ state: 'ready', text: '' }); h.loseAck(); await h.tick()
   assert.equal(h.writes, 0); other.render(); assert.equal(other.state.draft, 'untouched')
   h.mount(); await settle(); origin.render(); await settle(); origin.render(); assert.equal(h.writes, 1); assert.equal(origin.state.draft, ''); assert.equal(h.row, null); h.stop()
+})
+
+test('saved versions replace only the original draft while locked; close never repeats a write', async () => {
+  const h = harness(), m = h.mount('origin','A'); await settle(); await m.open(); m.render()
+  for (const text of ['AB','ABC','']) {
+    h.next({ text }); await h.tick(); m.render(); await settle(); m.render()
+    assert.equal(m.state.draft,text); assert.ok(m.card.inert); assert.equal(h.row.state,'editing')
+  }
+  h.next({ state:'ready',text:'' }); await h.tick(); m.render(); await settle()
+  assert.equal(h.row,null); assert.equal(h.writes,3); assert.equal(m.card.inert,false); h.stop()
+})
+
+test('missing status cannot unlock; confirmed crash keeps the last successful refill', async () => {
+  let row
+  const h = harness(undefined, x => { if (x.op === 'open') row = {...x,state:'editing',text:'AB'}; return json(row ?? null) })
+  const m = h.mount('origin','A'); await settle(); await m.open(); m.render(); assert.equal(m.state.draft,'AB')
+  const saved = row; row = null; await h.tick(); m.render(); assert.ok(m.card.inert)
+  row = {...saved,state:'error',error:'异常退出'}; await h.tick(); m.render()
+  assert.equal(m.state.draft,'AB'); assert.equal(m.card.inert,false); assert.match(m.notice(),/异常退出/); h.stop()
 })
 
 test('two composers closed in reverse: independent locks, exact text and one write per session', async () => {
@@ -114,7 +135,7 @@ test('rich quotes, host error, same-text new revision, and reload all preserve t
   m.state = { ...m.state, draftRev: 2 }; h.next({ state: 'ready', text: 'external' }); await h.tick(); m.render(); assert.equal(h.row.state, 'ready'); assert.equal(h.writes, 0)
   const fresh = harness(); fresh.reloadReceipt(h.row); const remount = fresh.mount('origin', 'external'); await settle(); remount.render()
   assert.equal(fresh.row.state, 'ready'); assert.equal(fresh.writes, 0); assert.equal(fresh.calls.includes('ack'), false)
-  const buttons = remount.tree.children[1].children.filter(c => c?.tag === 'button'); buttons[0].props.onClick(); await settle()
+  remount.click('使用外部草稿'); await settle()
   assert.equal(fresh.row, null); assert.equal(fresh.writes, 0); fresh.stop(); h.stop()
 })
 
@@ -180,6 +201,22 @@ for (const [name, response, hint] of [
 test('restored ready receipt is only refilled after explicit confirmation', async () => {
   const h = harness(); h.reloadReceipt({ sessionId: 'origin', id: 'previous', base: 'a', revision: 0, state: 'ready', text: '结果' })
   const m = h.mount('origin', '当前'); await settle(); m.render(); assert.equal(m.state.draft, '当前'); assert.equal(m.tree.children[0].props.disabled, true)
-  m.tree.children[1].children.find(c => c?.children?.[0] === '用外部结果替换当前草稿').props.onClick(); await settle()
+  m.click('使用外部草稿'); await settle()
   assert.equal(m.state.draft, '结果'); assert.deepEqual(h.calls, ['status', 'ack']); h.stop()
+})
+
+test('conflict stays silent until close; copy keeps latest and both decisions require confirmation', async () => {
+  const h = harness(), m = h.mount('origin','A'); await settle(); await m.open(); m.render()
+  m.semantic = 'local'; m.state = {...m.state, draft:'local',draftRev:1}
+  for (const text of ['AB','ABC']) {
+    h.next({text}); await h.tick(); m.render(); assert.ok(m.card.inert); assert.equal(m.notice(),''); assert.equal(m.state.draft,'local')
+  }
+  h.next({state:'ready'}); await h.tick(); m.render()
+  assert.match(m.notice(),/外部草稿未自动回填/); assert.equal(m.card.inert,false); assert.ok(m.tree.children[0].props.disabled)
+  await m.click('复制'); assert.equal(h.doc.copied,'ABC'); assert.ok(h.row)
+  h.doc.confirm = () => false; m.click('保留当前输入内容'); m.click('使用外部草稿'); assert.ok(h.row); assert.equal(h.writes,0)
+  h.doc.confirm = () => { m.state = {...m.state,draftRev:2}; return true }
+  m.click('使用外部草稿'); m.render(); assert.equal(h.writes,0); assert.ok(h.row)
+  h.doc.confirm = () => true; await m.click('保留当前输入内容'); await settle(); m.render()
+  assert.equal(m.state.draft,'local'); assert.equal(h.row,null); assert.equal(m.tree.children[0].props.disabled,false); h.stop()
 })

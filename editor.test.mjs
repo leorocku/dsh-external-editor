@@ -7,56 +7,8 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
-import { createEditor, editorRoute, preflight, readCudaDraft, windowGeometry } from './editor.js'
+import { createEditor, editorRoute, preflight, launchEditor } from './editor.js'
 import { apply } from './index.js'
-
-test('native whole-window receipt: never guess missing, ambiguous or discarded text', async t => {
-  const settings = await mkdtemp(join(tmpdir(), 'dsh-native-test-'))
-  t.after(() => rm(settings, { recursive: true, force: true }))
-  const draft = join(settings, 'draft.md'), session = 'default.cuda-session'
-  const history = name => writeFile(join(settings, 'history.json'), JSON.stringify({ session: name }))
-  const receipt = data => writeFile(join(settings, session), JSON.stringify(data))
-  const read = () => readCudaDraft(settings, draft)
-  await writeFile(draft, '旧存盘')
-  await history(session)
-  const tab = { file: draft, kind: '', modified: true, text: '' }
-  for (const text of ['', '\ufeff@目录/文件\r\n新稿\n  ', '保存后又改了🙂']) {
-    await receipt({ '000': { ...tab, text } }); assert.equal(await read(), text)
-  }
-  for (const data of [{}, { '000': { ...tab, file: draft + '.other' } },
-    { '000': { ...tab, text: undefined } }, { '000': { ...tab, text: null } },
-    { '000': tab, '001': { ...tab, file: 'unrelated' } }, { '000': { ...tab, pair: tab } },
-    { '000': { ...tab, text: 'x'.repeat(1024 * 1024 + 1) } }]) {
-    await receipt(data); await assert.rejects(read())
-  }
-  const clean = enc => receipt({ '000': { file: draft, kind: '', modified: false, enc } })
-  await clean('UTF-8'); assert.equal(await read(), '旧存盘')
-  await writeFile(draft, '\ufeff\ufeff字'); await clean('UTF-8 with BOM'); assert.equal(await read(), '\ufeff字')
-  await clean('UTF-8'); assert.equal(await read(), '\ufeff\ufeff字')
-  await writeFile(draft, 'missing signature'); await clean('UTF-8 with BOM'); await assert.rejects(read())
-  await clean('UTF-16 LE'); await assert.rejects(read())
-  await receipt({ '000': tab }); await history('other.cuda-session'); await assert.rejects(read())
-})
-
-test('only the last normally closed window rectangle is shared, including after restart', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-window-test-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const file = join(root, 'prefs', 'window-rect'), geometry = windowGeometry(file)
-  const [a, b, c] = await Promise.all(['a', 'b', 'c'].map(name => mkdtemp(join(root, name))))
-  const history = dir => join(dir, 'history.json')
-  await geometry.restore(a)
-  await assert.rejects(readFile(history(a)), { code: 'ENOENT' })
-  const save = (dir, main) => writeFile(history(dir), JSON.stringify({ session: 'private', pos: { main }, secret: 'draft' }))
-  await save(a, '30,30,1024,800'); await save(b, '-1920,-40,900,700')
-  await Promise.all([geometry.remember(a), geometry.remember(b), geometry.restore(c)])
-  assert.deepEqual(JSON.parse(await readFile(history(c))), { pos: { main: '-1920,-40,900,700' } })
-  await save(b, '30,40,0,800'); await geometry.remember(b)
-  assert.equal(await readFile(file, 'utf8'), '-1920,-40,900,700')
-  await rm(history(c)); await windowGeometry(file).restore(c)
-  assert.deepEqual(JSON.parse(await readFile(history(c))), { pos: { main: '-1920,-40,900,700' } })
-  await writeFile(file, 'not a rectangle'); await rm(history(c)); await geometry.restore(c)
-  await assert.rejects(readFile(history(c)), { code: 'ENOENT' })
-})
 
 test('local owner route: require an exact loopback origin even for a valid operation', async () => {
   const origin = 'http://127.0.0.1:1489'
@@ -84,55 +36,47 @@ test('local owner route: require an exact loopback origin even for a valid opera
   assert.equal(calls, 2)
 })
 
-test('return only the original session’s live result, including empty text; never substitute a saved file', async t => {
-  const temp = await mkdtemp(join(tmpdir(), 'dsh-editor-test-'))
-  t.after(() => rm(temp, { recursive: true, force: true }))
-  const pending = new Map()
-  const titles = { A: '本周/计划', B: '本周/计划', C: 'CON.log' }, dirs = new Set()
-  const names = { A: '本周_计划.md', B: '本周_计划.md', C: '_CON.log.md', D: '未命名对话.md' }
-  const dispatch = createEditor({ temp, workspace: async id => ({ cwd: temp, title: titles[id] }), launch: async (cwd, draft, result) => {
-    assert.equal(cwd, temp)
-    const bytes = await readFile(draft)
-    assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf])
-    const base = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-    assert.equal(basename(draft), names[base[0]])
-    assert.equal(dirname(dirname(draft)), temp)
-    assert.ok(!dirs.has(dirname(draft))); dirs.add(dirname(draft))
-    await writeFile(draft, 'last save, not the screen')
-    await new Promise(resolve => pending.set(base, async bytes => {
-      if (bytes !== undefined) await writeFile(result, bytes)
-      resolve()
-    }))
-  } })
-  const status = (sessionId) => dispatch({ op: 'status', sessionId })
-  async function until(f) { for (let i = 0; i < 400; i++) { const v = await f(); if (v) return v; await wait(5) } assert.fail('editor state did not settle') }
-  await assert.rejects(dispatch({ op: 'open', sessionId: 'A', id: randomUUID(), revision: -1, base: '' }))
-  await assert.rejects(dispatch({ op: 'open', sessionId: 'A', id: randomUUID(), revision: 0, base: '字'.repeat(350000) }))
-  await assert.rejects(dispatch({ op: 'open', sessionId: 'A', id: randomUUID(), revision: 0, base: '\ud800' }))
-  const sessions = ['A', 'B', 'C', 'D'].map(sessionId => ({ sessionId, id: randomUUID(), base: sessionId + ': @文件.md\n', revision: 0, op: 'open' }))
-  for (const input of sessions) {
-    assert.equal((await dispatch(input)).state, 'editing')
-    assert.equal((await dispatch(input)).id, input.id)
-    await assert.rejects(dispatch({ ...input, id: randomUUID() }))
+test('same names stay isolated, saves are visible before reverse close and snapshots never count', async t => {
+  const temp = await tempDir(t), windows = []
+  const dispatch = createEditor({ temp, workspace: () => ({ cwd: temp, title: 'CON.log/计划' }),
+    launch: async (cwd, draft) => {
+      const exit = Promise.withResolvers()
+      windows.push({ draft, exit, cwd })
+      return { closed: exit.promise }
+    } })
+  for (const base of ['字'.repeat(350000), '\ud800']) await assert.rejects(dispatch({ ...input, base }))
+  await assert.rejects(dispatch({ ...input, revision: -1 }))
+  const other = { ...input, sessionId: 'other', id: randomUUID() }
+  await dispatch(input); await dispatch(other)
+  const [a,b] = windows
+  assert.notEqual(dirname(a.draft), dirname(b.draft))
+  assert.equal(a.cwd, temp)
+  assert.match(basename(a.draft), /^_CON\.log_计划_\d{6}_\d{6}\.md$/)
+  assert.deepEqual(await readdir(dirname(a.draft)), [basename(a.draft)])
+  await writeFile(join(dirname(a.draft), 'default.cuda-session'), '{"000":{"text":"ignored"}}')
+  for (const text of ['AB','ABC','', '\ufeff中文\n']) {
+    await writeFile(a.draft, text ? '\ufeff'+text : '')
+    const row = await dispatch(status)
+    assert.equal(row.state, 'editing'); assert.equal(row.text, text)
+    await assert.rejects(dispatch(ack))
   }
-  await until(() => pending.size === sessions.length)
-  const cases = [[sessions[1], ''], [sessions[0], '\ufeff@中文\r\n\n  '], [sessions[3], Buffer.from([255])], [sessions[2], undefined]]
-  for (const [input, text] of cases) {
-    await pending.get(input.base)(text)
-    const reply = await until(async () => { const r = await status(input.sessionId); return r.state !== 'editing' && r })
-    assert.equal(reply.id, input.id)
-    assert.equal(reply.state, typeof text === 'string' ? 'ready' : 'error')
-    assert.equal(reply.text, typeof text === 'string' ? text : undefined)
-    if (reply.state === 'error') {
-      assert.match(reply.error, /系统临时目录的 dsh-editor-/)
-      assert.ok(!reply.error.includes(temp))
-    }
-    await assert.rejects(dispatch({ ...input, op: 'ack', id: randomUUID() }))
-    assert.deepEqual(await status(input.sessionId), reply)
-    await dispatch({ ...input, op: 'ack' })
-    assert.equal(await status(input.sessionId), null)
-  }
+  b.exit.resolve(true)
+  assert.equal((await final(dispatch, other.sessionId)).text, input.base)
+  assert.equal((await dispatch(status)).state, 'editing')
+  await writeFile(a.draft,'latest'); a.exit.resolve(true)
+  assert.equal((await final(dispatch)).text, 'latest')
+  await assert.rejects(dispatch({ ...ack, id: other.id }))
+  await dispatch(ack); assert.deepEqual(await readdir(dirname(a.draft)), ['default.cuda-session'])
 })
+
+async function final(dispatch, sessionId = input.sessionId) {
+  for (let i=0; i<200; i++) {
+    const row = await dispatch({ op:'status', sessionId })
+    if (row.state !== 'editing') return row
+    await wait(10)
+  }
+  assert.fail('no final receipt')
+}
 
 const input = { op: 'open', sessionId: 'test', id: '128a4201-c195-4036-9181-cb65222669b1', revision: 3, base: 'private draft' }
 const status = { op: 'status', sessionId: input.sessionId }
@@ -163,14 +107,30 @@ test('open rejects unsupported environments before creating drafts; neither erro
   await assert.rejects(dispatch(input), /程序文件/)
   assert.deepEqual(await readdir(temp), ['folder.exe'])
   cwd = process.execPath; await assert.rejects(dispatch(input), /目录存在/)
-  assert.equal(await preflight({ executable: process.execPath }, temp), process.execPath)
+  await assert.rejects(preflight({ executable: process.execPath }, temp), /未验证/)
+})
+
+test('launch uses only verified flags and the session cwd; early exit is not a window receipt', async t => {
+  const temp = await tempDir(t), draft = join(temp, '草稿.md')
+  let call
+  t.mock.method(childProcess, 'spawn', (exe,args,opts) => {
+    call = {exe,args,opts}
+    const child = new childProcess.ChildProcess()
+    queueMicrotask(() => child.emit('close',0))
+    return child
+  })
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  await assert.rejects(launchEditor('checked.exe', temp, draft), /窗口/)
+  assert.deepEqual(call.args,['-n','-nsl','-nss','-nh',draft]); assert.equal(call.opts.cwd,temp)
+  assert.deepEqual(await readdir(temp), [])
 })
 
 test('simultaneous open and status wait for one check, one draft and one receipt', async t => {
   const temp = await tempDir(t), gate = Promise.withResolvers(), started = Promise.withResolvers(), receipt = Promise.withResolvers()
   let checks = 0, launches = 0
   const dispatch = createEditor({ temp, workspace: () => ({ cwd: temp, title: 'con' }), check: () => { checks++; return gate.promise },
-    launch: (exe, cwd, draft) => { launches++; started.resolve({ exe, cwd, draft }); return receipt.promise } })
+    launch: (exe, cwd, draft) => { launches++; started.resolve({ exe, cwd, draft }); return { closed: receipt.promise } } })
   const first = dispatch(input), duplicate = dispatch(input), recovery = dispatch(status)
   await assert.rejects(dispatch({ ...input, revision: 4 }), /已有/)
   await assert.rejects(dispatch(ack), /尚未结束/)
@@ -181,7 +141,7 @@ test('simultaneous open and status wait for one check, one draft and one receipt
   assert.equal(exe, 'checked.exe'); assert.equal(cwd, temp); assert.equal(checks, 1); assert.equal(launches, 1)
   assert.equal(await readFile(draft, 'utf8'), '\uFEFF' + input.base)
   await writeFile(join(dirname(draft), 'unknown'), 'keep')
-  receipt.resolve({ text: '' })
+  await writeFile(draft, ''); receipt.resolve(true)
   let row
   for (let n = 0; n < 100; n++) { row = await dispatch(status); if (row.state === 'ready') break; await wait(5) }
   assert.equal(row.state, 'ready'); assert.equal(row.text, ''); assert.deepEqual(await dispatch(input), row)
@@ -189,12 +149,31 @@ test('simultaneous open and status wait for one check, one draft and one receipt
   assert.deepEqual(await readdir(dirname(draft)), ['unknown'])
 })
 
+for (const normal of [true,false]) test(`retry failed reads, retain recovery file on ${normal ? 'final failure' : 'crash'}`, async t => {
+  const temp = await tempDir(t), exit = Promise.withResolvers()
+  let file
+  const dispatch = createEditor({ temp, workspace: () => ({ cwd: temp }), launch: async (_, draft) => {
+    file = draft; return { closed: exit.promise }
+  } })
+  await dispatch(input)
+  assert.match(basename(file), /^未命名_\d{6}_\d{6}\.md$/)
+  await writeFile(file, 'AB'); assert.equal((await dispatch(status)).text,'AB')
+  await writeFile(file, Buffer.from([255])); assert.equal((await dispatch(status)).text,'AB')
+  await writeFile(file,'ABC'); assert.equal((await dispatch(status)).text,'ABC')
+  const last = Buffer.from(normal ? [255] : 'not synchronized')
+  await writeFile(file,last); exit.resolve(normal)
+  const result = await final(dispatch)
+  assert.equal(result.state,'error'); assert.equal(result.text,undefined)
+  assert.match(result.error,normal ? /无法读取/ : /异常退出/); assert.ok(result.error.includes(basename(dirname(file))))
+  await dispatch(ack); assert.deepEqual(await readFile(file),last)
+})
+
 test('failed preflight releases concurrent callers and permits a retry', async t => {
   const temp = await tempDir(t), gate = Promise.withResolvers()
   let calls = 0
   const started = Promise.withResolvers()
   const dispatch = createEditor({ temp, workspace: () => ++calls === 1 ? gate.promise : { cwd: temp },
-    check: () => 'checked.exe', launch: async () => { started.resolve(); return { text: '' } } })
+    check: () => 'checked.exe', launch: async () => { started.resolve(); return { closed: Promise.resolve(true) } } })
   const requests = [dispatch(input), dispatch(input)].map(p => assert.rejects(p, e => /重新打开/.test(e.message) && !e.message.includes('private')))
   const recovery = dispatch(status)
   gate.reject(new Error('private workspace details'))
@@ -202,44 +181,6 @@ test('failed preflight releases concurrent callers and permits a retry', async t
   assert.deepEqual(await readdir(temp), [])
   assert.equal((await dispatch(input)).state, 'editing'); assert.equal(calls, 2)
   await started.promise
-})
-
-test('launch restores the rectangle before spawning and remembers only a clean exit', async t => {
-  const temp = await tempDir(t), prefs = join(temp, 'dsh-external-editor'), file = join(prefs, 'window-rect')
-  // Isolate the production preference path; never touch the actual user's rectangle.
-  const previous = process.env.LOCALAPPDATA
-  process.env.LOCALAPPDATA = temp
-  let launchEditor
-  try { ({ launchEditor } = await import('./editor.js?isolated-launch')) } finally {
-    if (previous === undefined) delete process.env.LOCALAPPDATA
-    else process.env.LOCALAPPDATA = previous
-  }
-  let started
-  t.mock.method(childProcess, 'spawn', () => {
-    const child = new childProcess.ChildProcess()
-    started.resolve(child)
-    return child
-  })
-  syncBuiltinESMExports()
-  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
-  let rect = '0,0,900,600'
-  await mkdir(prefs); await writeFile(file, rect)
-  for (const code of [0, 1]) {
-    const dir = join(temp, `round-${code}`), draft = join(dir, 'private.md'), session = 'default.cuda-session'
-    const history = join(dir, 'settings', 'history.json')
-    await mkdir(dir)
-    started = Promise.withResolvers()
-    const result = launchEditor(process.execPath, temp, draft)
-    const child = await Promise.race([started.promise, result])
-    assert.deepEqual(JSON.parse(await readFile(history, 'utf8')), { pos: { main: rect } })
-    const moved = `${code},-42,1280,800`
-    await writeFile(history, JSON.stringify({ session, pos: { main: moved }, recent: draft }))
-    await writeFile(join(dir, 'settings', session), JSON.stringify({ '000': { file: draft, kind: '', modified: true, text: 'private' } }))
-    child.emit('close', code)
-    if (!code) { assert.equal((await result).text, 'private'); rect = moved }
-    else await assert.rejects(result, /异常退出/)
-    assert.equal(await readFile(file, 'utf8'), rect)
-  }
 })
 
 test('host reads the session directory through a disposed observation instead of inspectSession', async () => {

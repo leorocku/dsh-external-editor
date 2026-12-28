@@ -10,7 +10,7 @@ import { createEditor, preflight, editorRoute, type EditorConfig } from './edito
 export const name = 'dsh-external-editor'
 export const inject = ['connection', 'webServer', 'sessionQuery', 'workingDirectory']
 export const Config = z.object({
-  executable: z.string().description('编辑器 .exe 的绝对路径；默认使用用户目录下的 Programs/cudatext/cudatext.exe。'),
+  executable: z.string().description('已验证的 cudatext.exe 绝对路径；默认使用 Program Files 下的 cudatext/cudatext.exe。'),
 })
 export function apply(ctx: Context, config: EditorConfig) {
   const dispatch = createEditor({
