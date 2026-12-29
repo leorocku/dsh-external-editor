@@ -45,6 +45,8 @@ Windows 11 Pro 10.0.26300，DSH 0.3.0-rc.5。`C:\Program Files\cudatext\cudatext
 
 本机原生准入指纹 SHA-256：`C927F5FFE64B3E3A5F502B3DFB2BC371654E5FFF14D27AD1A86008EEA26E1744`。指纹只识别可执行文件，不能证明任意用户配置或未来版本都兼容。上游源码分析只解释行为，不计入桌面通过数。
 
+2026-12-28 补充：另一台本机安装的 CudaText 1.237.3（`%USERPROFILE%\Programs\cudatext\cudatext.exe`，`history.txt` 首项为 `1.237.3`，PE 文件版本仍写 `1.236.0.0`）SHA-256 为 `16B63FC1B86C5211BF8CA5EA5F3B8E6CF148DF2F1B86A1F1E8AE734172685446`。该指纹只作为调研记录保留；插件运行期已不做哈希校验（见 [ADR-0004](../adr/0004-no-runtime-editor-version-gate.md)），此构建也未执行原生窗口验收，行为兼容性待实测确认。
+
 **新 Host + 原生窗口**：`node native-acceptance.mjs clean` 实际启动 `Gate-clean_261228_082505.md`，PID 8172 / HWND 658776，确认已绑定；桌面工具关闭该窗，Host 最终读取 `A` 并确认清理。其余交互脚本未执行。阶段一人工按键和并发实测不是新 Host 的自动回填证明。
 
 **DSH Desktop + 新插件：AC01–AC13 全部未验证。** 未替换在用插件。以下为[工单](https://github.com/leorocku/dsh-external-editor/issues/4)各例已有旁证，不能据此判定端到端通过。实测须逐例核对原输入框全文、锁定、消息数及其他对话；初始稿 `A`。

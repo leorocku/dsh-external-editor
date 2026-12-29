@@ -107,7 +107,23 @@ test('open rejects unsupported environments before creating drafts; neither erro
   await assert.rejects(dispatch(input), /程序文件/)
   assert.deepEqual(await readdir(temp), ['folder.exe'])
   cwd = process.execPath; await assert.rejects(dispatch(input), /目录存在/)
-  await assert.rejects(preflight({ executable: process.execPath }, temp), /未验证/)
+  await assert.rejects(preflight({ executable: process.execPath }, temp), /cudatext\.exe/)
+})
+
+test('auto-detects CudaText from the registry without a hash check when executable is unset', async t => {
+  if (process.platform !== 'win32') return
+  const temp = await tempDir(t), exe = join(temp, 'cudatext.exe')
+  await writeFile(exe, 'stub')
+  const calls = []
+  t.mock.method(childProcess, 'execFile', (_, args, opts, cb) => {
+    const script = args[args.length - 1]
+    calls.push(script)
+    cb(null, exe + '\r\n')
+  })
+  syncBuiltinESMExports(); t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  assert.equal(await preflight({}, temp), exe)
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].includes('App Paths'))
 })
 
 test('launch uses only verified flags and the session cwd; early exit is not a window receipt', async t => {

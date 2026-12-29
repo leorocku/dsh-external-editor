@@ -56,29 +56,80 @@ function editorEnv() {
 }
 
 // Static scripts only. Never interpolate a user path or conversation title into PowerShell.
-function probe(script: string, fields: Record<string,string>) {
+function powershell(script: string, fields: Record<string, string> = {}) {
   const system = join(process.env.SystemRoot || 'C:\\Windows', 'System32')
-  return new Promise<boolean>(resolve => {
+  return new Promise<string | null>(resolve => {
     execFile(join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile','-NonInteractive','-Command', script],
       { cwd: system, windowsHide: true, timeout: 15000, env: { ...editorEnv(), ...fields } },
-      (error, stdout) => resolve(!error && stdout.trim() === 'OK'))
+      (error, stdout) => resolve(error ? null : stdout.trim()))
   })
 }
+const probe = (script: string, fields: Record<string,string>) => powershell(script, fields).then(out => out === 'OK')
 
 export interface EditorConfig { executable?: string }
+
+// 静态脚本：从安装器写入的注册表项里收集 cudatext.exe 候选路径，每行一个。
+const REGISTRY_SCRIPT = String.raw`
+$out = New-Object System.Collections.Generic.List[string]
+foreach ($k in @(
+  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\cudatext.exe',
+  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\cudatext.exe',
+  'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\cudatext.exe'
+)) {
+  try {
+    $v = (Get-ItemProperty -LiteralPath $k -ErrorAction Stop).'(default)'
+    if ($v) { $out.Add(([string]$v).Trim('"')) }
+  } catch {}
+}
+Get-ItemProperty -Path @(
+  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+  'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+) -ErrorAction SilentlyContinue | Where-Object {
+  $_.DisplayName -match 'CudaText' -or $_.InstallLocation -match 'cudatext' -or $_.DisplayIcon -match 'cudatext'
+} | ForEach-Object {
+  if ($_.InstallLocation) { $out.Add((Join-Path $_.InstallLocation 'cudatext.exe')) }
+  if ($_.DisplayIcon) { $out.Add((($_.DisplayIcon -replace ',\s*-?\d+\s*$', '') -replace '^"|"$', '')) }
+}
+$out | Select-Object -Unique
+`
+
+async function editorCandidates() {
+  const list: string[] = []
+  const registered = await powershell(REGISTRY_SCRIPT)
+  if (registered) list.push(...registered.split(/\r?\n/).map(line => line.trim().replace(/^"|"$/g, '')))
+  for (const dir of (process.env.PATH || '').split(';')) if (dir.trim()) list.push(join(dir.trim().replace(/^"|"$/g, ''), 'cudatext.exe'))
+  for (const base of [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Programs'), process.env.USERPROFILE && join(process.env.USERPROFILE, 'Programs')]) {
+    if (base) list.push(join(base, 'cudatext', 'cudatext.exe'))
+  }
+  const seen = new Set<string>()
+  return list.filter(exe => {
+    const key = exe.toLowerCase()
+    if (!exe || seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
 
 export async function preflight(config: EditorConfig, cwd: unknown, platform = process.platform) {
   if (platform !== 'win32') bad('外部编辑只支持 Windows；请在本机 Windows 上打开此对话。')
   if (!localDrive(cwd)) bad('请将原会话的工作目录切换到本机盘符下的绝对路径。')
   if (!(await stat(cwd).catch(() => null))?.isDirectory()) bad('请确认原会话的工作目录存在且可访问，或切换到可用目录。')
-  const exe = config.executable || join(process.env.ProgramFiles || 'C:\\Program Files', 'cudatext', 'cudatext.exe')
-  if (!localDrive(exe) || !/\.exe$/i.test(exe)) bad('请将插件 executable 设为本机 CudaText .exe 的绝对路径，不要填写命令行。')
-  if (!(await stat(exe).catch(() => null))?.isFile()) bad('未找到可用的 CudaText 程序文件；请安装 CudaText 或修正插件 executable。')
-  await access(exe, constants.R_OK).catch(() => bad('无法读取 CudaText 程序；请检查 executable 的文件权限。'))
-  if (!/^cudatext\.exe$/i.test(basename(exe)) || !await probe(`
-    if ((Get-FileHash -LiteralPath $env:EDITOR_EXE -Algorithm SHA256).Hash -eq 'C927F5FFE64B3E3A5F502B3DFB2BC371654E5FFF14D27AD1A86008EEA26E1744') { 'OK' }
-  `, { EDITOR_EXE: exe })) bad('未验证此程序或无法检查文件；请配置已验证的 CudaText 1.236.0.0，并确认 Windows PowerShell 可用。')
-  return exe
+  if (config.executable) {
+    const exe = config.executable
+    if (!localDrive(exe) || !/\.exe$/i.test(exe)) bad('请将插件 executable 设为本机 CudaText .exe 的绝对路径，不要填写命令行。')
+    if (!(await stat(exe).catch(() => null))?.isFile()) bad('未找到可用的 CudaText 程序文件；请安装 CudaText 或修正插件 executable。')
+    await access(exe, constants.R_OK).catch(() => bad('无法读取 CudaText 程序；请检查 executable 的文件权限。'))
+    if (!/^cudatext\.exe$/i.test(basename(exe))) bad('请将插件 executable 指向 cudatext.exe。')
+    return exe
+  }
+  for (const exe of await editorCandidates()) {
+    if (!localDrive(exe) || !/^cudatext\.exe$/i.test(basename(exe))) continue
+    if (!(await stat(exe).catch(() => null))?.isFile()) continue
+    if (!(await access(exe, constants.R_OK).then(() => true, () => false))) continue
+    return exe
+  }
+  bad('未找到可用的 CudaText 程序文件；请安装 CudaText，或将它的安装目录加入 PATH，或在插件 executable 中填写绝对路径。')
 }
 
 export async function launchEditor(exe: string, cwd: string, draft: string) {
