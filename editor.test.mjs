@@ -126,6 +126,27 @@ test('auto-detects CudaText from the registry without a hash check when executab
   assert.ok(calls[0].includes('App Paths'))
 })
 
+test('caches the auto-detected editor across opens and re-detects after it disappears', async t => {
+  if (process.platform !== 'win32') return
+  const temp = await tempDir(t), first = join(temp, 'first'), second = join(temp, 'second')
+  await mkdir(first); await mkdir(second)
+  const one = join(first, 'cudatext.exe'), two = join(second, 'cudatext.exe')
+  await writeFile(one, 'stub')
+  let found = one, calls = 0
+  t.mock.method(childProcess, 'execFile', (_, __, ___, cb) => {
+    calls++
+    cb(null, found + '\r\n')
+  })
+  syncBuiltinESMExports(); t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  assert.equal(await preflight({}, temp), one)
+  assert.equal(await preflight({}, temp), one)
+  assert.equal(calls, 1)
+  await rm(one)
+  await writeFile(two, 'stub'); found = two
+  assert.equal(await preflight({}, temp), two)
+  assert.equal(calls, 2)
+})
+
 test('launch uses only verified flags and the session cwd; early exit is not a window receipt', async t => {
   const temp = await tempDir(t), draft = join(temp, '草稿.md')
   let call

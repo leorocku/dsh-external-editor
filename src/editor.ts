@@ -111,6 +111,37 @@ async function editorCandidates() {
   })
 }
 
+const usableExe = async (exe: string) => localDrive(exe) && /^cudatext\.exe$/i.test(basename(exe))
+  && (await stat(exe).catch(() => null))?.isFile() === true
+  && await access(exe, constants.R_OK).then(() => true, () => false)
+
+let foundExe: string | undefined
+let finding: Promise<string> | undefined
+
+async function detectExe() {
+  for (const exe of await editorCandidates()) {
+    if (await usableExe(exe)) return exe
+  }
+  bad('未找到可用的 CudaText 程序文件；请安装 CudaText，或将它的安装目录加入 PATH，或在插件 executable 中填写绝对路径。')
+}
+
+function detectOnce(): Promise<string> {
+  finding ??= detectExe().then(exe => {
+    foundExe = exe
+    return exe
+  }).finally(() => { finding = undefined })
+  return finding
+}
+
+async function autoDetectExe(): Promise<string> {
+  while (foundExe) {
+    const cached = foundExe
+    if (await usableExe(cached)) return cached
+    if (foundExe === cached) foundExe = undefined
+  }
+  return detectOnce()
+}
+
 export async function preflight(config: EditorConfig, cwd: unknown, platform = process.platform) {
   if (platform !== 'win32') bad('外部编辑只支持 Windows；请在本机 Windows 上打开此对话。')
   if (!localDrive(cwd)) bad('请将原会话的工作目录切换到本机盘符下的绝对路径。')
@@ -123,13 +154,7 @@ export async function preflight(config: EditorConfig, cwd: unknown, platform = p
     if (!/^cudatext\.exe$/i.test(basename(exe))) bad('请将插件 executable 指向 cudatext.exe。')
     return exe
   }
-  for (const exe of await editorCandidates()) {
-    if (!localDrive(exe) || !/^cudatext\.exe$/i.test(basename(exe))) continue
-    if (!(await stat(exe).catch(() => null))?.isFile()) continue
-    if (!(await access(exe, constants.R_OK).then(() => true, () => false))) continue
-    return exe
-  }
-  bad('未找到可用的 CudaText 程序文件；请安装 CudaText，或将它的安装目录加入 PATH，或在插件 executable 中填写绝对路径。')
+  return autoDetectExe()
 }
 
 export async function launchEditor(exe: string, cwd: string, draft: string) {
