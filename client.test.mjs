@@ -9,11 +9,23 @@ const settle = () => new Promise(resolve => setImmediate(resolve))
 // Exercise the shipped loader entry, handlers and effects; no Desktop/profile or React installation needed.
 function harness(location = { protocol: 'dsh-app:', host: 'app' }, reply, crypto = { randomUUID }) {
   const receipts = new Map()
-  let button, shortcut, active, failAck, writes = 0, id = 0
+  let button, shortcut, active, failAck, writes = 0, id = 0, configPage
   const timers = new Map(), cleanup = [], doc = {}, calls = [], sessions = new Map()
+  const config = { status: 'ready', value: { editor: 'cudatext', cudatextExecutable: '', sublimeExecutable: '' }, revision: 1, writable: true }
+  const mutations = [], configListeners = new Set()
+  const configForm = {
+    getSnapshot: () => config,
+    subscribe(listener) { configListeners.add(listener); return () => configListeners.delete(listener) },
+    async mutate(ops, revision) { mutations.push({ ops, revision }); return true },
+  }
   const react = {
     createElement(tag, props, ...children) { if (props?.ref) props.ref.current = active.button; return { tag, props, children } },
     useRef() { return active.hooks[active.i++] ??= { current: null } }, useCallback: fn => fn, useSyncExternalStore(_, getSnapshot) { return getSnapshot?.() },
+    useState(initial) {
+      const i = active.i++, m = active
+      if (!(i in m.hooks)) m.hooks[i] = typeof initial === 'function' ? initial() : initial
+      return [m.hooks[i], value => { m.hooks[i] = typeof value === 'function' ? value(m.hooks[i]) : value }]
+    },
     useEffect(fn, deps) {
       const i = active.i++, hook = active.hooks[i]
       if (hook && deps?.every((d, j) => Object.is(d, hook.deps?.[j]))) return
@@ -23,7 +35,19 @@ function harness(location = { protocol: 'dsh-app:', host: 'app' }, reply, crypto
   react.useLayoutEffect = react.useEffect
   const ctx = { effect(fn) { cleanup.push(fn()) }, shortcuts: { register(o) { shortcut = o } },
     slots: { inject(_, f) { f() }, entries: () => [{ store: { spec: { persist: 'dsh.conversation' } } }],
-      register(o, component) { assert.equal(o.name, 'conversation.input.right'); button = component; return () => {} } },
+      register(o, component) {
+        if (o.name === 'conversation.input.right') button = component
+        else if (o.name === 'plugins.row.config') { assert.equal(o.key, 'dsh-external-editor#dsh-external-editor'); configPage = component }
+        else assert.fail(`unexpected slot ${o.name}`)
+        return () => {}
+      } },
+    configForms: {
+      get(id) { assert.equal(id, 'dsh-external-editor'); return configForm },
+      whileServed(namespaces, register) {
+        assert.deepEqual([...namespaces], ['dsh-external-editor'])
+        return register(new Set(namespaces))
+      },
+    },
     sessions: { retain(s) { return { s, ready: Promise.resolve(), release() {} } } },
     uiSession: { pendingInteractions: { subscribe: () => () => {}, getSnapshot() {
       return new Map([...sessions].filter(([, m]) => m.pending).map(([id]) => [id, { pendingInteraction: true }]))
@@ -59,7 +83,17 @@ function harness(location = { protocol: 'dsh-app:', host: 'app' }, reply, crypto
     m.notice = () => m.tree.children[1]?.children?.flatMap(c => typeof c === 'string' ? [c] : c?.children ?? []).join(' ') ?? ''
     m.render(); return m
   }
-  return { mount, doc, calls, get shortcut() { return shortcut }, get writes() { return writes }, get row() { return receipts.get('origin') ?? null },
+  function mountConfig() {
+    const m = { hooks: [], effects: [], i: 0, button: null }
+    m.render = (props = { view: 'page' }) => {
+      active = m; m.i = 0; m.effects = []
+      m.tree = configPage(props)
+      m.effects.splice(0).forEach(f => f())
+      return m.tree
+    }
+    return m
+  }
+  return { mount, mountConfig, doc, calls, config, mutations, get configPage() { return configPage }, get shortcut() { return shortcut }, get writes() { return writes }, get row() { return receipts.get('origin') ?? null },
     next(v, s = 'origin') { Object.assign(receipts.get(s), v) }, loseAck() { failAck = true }, async tick() { [...timers.values()].forEach(fn => fn()); await settle() },
     reloadReceipt(v) { receipts.set(v.sessionId, v) }, stop() { cleanup.forEach(f => f?.()) } }
 }
@@ -232,4 +266,40 @@ test('conflict stays silent until close; copy keeps latest and both decisions re
   m.click('使用外部草稿'); m.render(); assert.equal(h.writes,0); assert.ok(h.row)
   h.doc.confirm = () => true; await m.click('保留当前输入内容'); await settle(); m.render()
   assert.equal(m.state.draft,'local'); assert.equal(h.row,null); assert.equal(m.tree.children[0].props.disabled,false); h.stop()
+})
+
+function nodes(node) {
+  const out = []
+  const visit = value => {
+    if (Array.isArray(value)) { for (const item of value) visit(item); return }
+    if (!value || typeof value !== 'object' || value.tag === undefined) return
+    out.push(value)
+    for (const child of value.children ?? []) visit(child)
+  }
+  visit(node)
+  return out
+}
+
+test('plugin config page selects the default editor and submits per-editor paths', async () => {
+  const h = harness()
+  const page = h.mountConfig()
+  let all = nodes(page.render())
+  const select = all.find(n => n.tag === 'select')
+  assert.deepEqual(select.children.flat().map(o => o.props.value), ['cudatext', 'sublime'])
+  assert.equal(select.props.value, 'cudatext')
+  assert.equal(all.filter(n => n.tag === 'input').length, 2)
+  select.props.onChange({ target: { value: 'sublime' } })
+  all = nodes(page.render())
+  const path = 'C:\\Program Files\\Sublime Text\\sublime_text.exe'
+  all.filter(n => n.tag === 'input')[1].props.onChange({ target: { value: path } })
+  const form = nodes(page.render()).find(n => n.tag === 'form')
+  await form.props.onSubmit({ preventDefault() {} })
+  await settle()
+  assert.equal(h.mutations.length, 1)
+  assert.equal(h.mutations[0].revision, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(h.mutations[0].ops)), [
+    { op: 'set', path: ['editor'], value: 'sublime' },
+    { op: 'unset', path: ['cudatextExecutable'] },
+    { op: 'set', path: ['sublimeExecutable'], value: path },
+  ])
 })

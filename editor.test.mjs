@@ -2,13 +2,25 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import childProcess from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { syncBuiltinESMExports } from 'node:module'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
-import { createEditor, editorRoute, preflight, launchEditor } from './editor.js'
-import { apply } from './index.js'
+import { createEditor, editorRoute, preflight } from './editor.js'
+import { createCudaTextAdapter, createSublimeAdapter, EditorError } from './editors.js'
+import { apply, Config } from './index.js'
+
+function fakeAdapter(launch, check) {
+  return {
+    id: 'cudatext', name: 'CudaText',
+    async prepare(cwd) {
+      if (check) await check(cwd)
+      return { launch: draft => launch(cwd, draft) }
+    },
+  }
+}
 
 test('local owner route: require an exact loopback origin even for a valid operation', async () => {
   const origin = 'http://127.0.0.1:1489'
@@ -39,11 +51,11 @@ test('local owner route: require an exact loopback origin even for a valid opera
 test('same names stay isolated, saves are visible before reverse close and snapshots never count', async t => {
   const temp = await tempDir(t), windows = []
   const dispatch = createEditor({ temp, workspace: () => ({ cwd: temp, title: 'CON.log/计划' }),
-    launch: async (cwd, draft) => {
+    editor: () => fakeAdapter(async (cwd, draft) => {
       const exit = Promise.withResolvers()
       windows.push({ draft, exit, cwd })
       return { closed: exit.promise }
-    } })
+    }) })
   for (const base of ['字'.repeat(350000), '\ud800']) await assert.rejects(dispatch({ ...input, base }))
   await assert.rejects(dispatch({ ...input, revision: -1 }))
   const other = { ...input, sessionId: 'other', id: randomUUID() }
@@ -90,7 +102,10 @@ async function tempDir(t) {
 test('open rejects unsupported environments before creating drafts; neither errors nor status echo paths', async t => {
   const temp = await tempDir(t)
   let platform = 'linux', cwd = temp, executable = 'private-relative.exe'
-  const dispatch = createEditor({ temp, workspace: () => ({ cwd }), check: cwd => preflight({ executable }, cwd, platform), launch: assert.fail })
+  const dispatch = createEditor({
+    temp, workspace: () => ({ cwd }),
+    editor: () => ({ id: 'cudatext', name: 'CudaText', prepare: cwd => preflight(createCudaTextAdapter(() => executable), cwd, platform) }),
+  })
   async function rejected(reason) {
     await assert.rejects(dispatch(input), e => reason.test(e.message) && !e.message.includes('private') && !e.message.includes(temp))
     assert.equal(await dispatch(status), null)
@@ -107,7 +122,7 @@ test('open rejects unsupported environments before creating drafts; neither erro
   await assert.rejects(dispatch(input), /程序文件/)
   assert.deepEqual(await readdir(temp), ['folder.exe'])
   cwd = process.execPath; await assert.rejects(dispatch(input), /目录存在/)
-  await assert.rejects(preflight({ executable: process.execPath }, temp), /cudatext\.exe/)
+  await assert.rejects(preflight(createCudaTextAdapter(() => process.execPath), temp), /cudatext\.exe/)
 })
 
 test('auto-detects CudaText from the registry without a hash check when executable is unset', async t => {
@@ -121,7 +136,7 @@ test('auto-detects CudaText from the registry without a hash check when executab
     cb(null, exe + '\r\n')
   })
   syncBuiltinESMExports(); t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
-  assert.equal(await preflight({}, temp), exe)
+  await preflight(createCudaTextAdapter(), temp)
   assert.equal(calls.length, 1)
   assert.ok(calls[0].includes('App Paths'))
 })
@@ -138,17 +153,68 @@ test('caches the auto-detected editor across opens and re-detects after it disap
     cb(null, found + '\r\n')
   })
   syncBuiltinESMExports(); t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
-  assert.equal(await preflight({}, temp), one)
-  assert.equal(await preflight({}, temp), one)
+  const adapter = createCudaTextAdapter()
+  await preflight(adapter, temp)
+  await preflight(adapter, temp)
   assert.equal(calls, 1)
   await rm(one)
   await writeFile(two, 'stub'); found = two
-  assert.equal(await preflight({}, temp), two)
+  await preflight(adapter, temp)
   assert.equal(calls, 2)
 })
 
+test('auto-detects Sublime Text from its registry entry when executable is unset', async t => {
+  if (process.platform !== 'win32') return
+  const temp = await tempDir(t), exe = join(temp, 'sublime_text.exe')
+  await writeFile(exe, 'stub')
+  const calls = []
+  t.mock.method(childProcess, 'execFile', (_, args, opts, cb) => {
+    const script = args[args.length - 1]
+    calls.push(script)
+    cb(null, exe + '\r\n')
+  })
+  syncBuiltinESMExports(); t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  await preflight(createSublimeAdapter(), temp)
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].includes('Sublime'))
+})
+
+test('Sublime Text launches a new window and closes when the window disappears', async t => {
+  if (process.platform !== 'win32') return
+  const temp = await tempDir(t), exe = join(temp, 'sublime_text.exe'), draft = join(temp, '草稿.md')
+  await writeFile(exe, 'stub')
+  const spawns = []
+  let watcher
+  t.mock.method(childProcess, 'spawn', (bin, args, opts) => {
+    const child = new EventEmitter()
+    child.stdout = new EventEmitter()
+    child.stdout.setEncoding = () => {}
+    child.kill = () => {}
+    if (bin === exe) child.pid = 4321
+    else watcher = child
+    spawns.push({ bin, args, opts })
+    return child
+  })
+  syncBuiltinESMExports(); t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  const launcher = await preflight(createSublimeAdapter(() => exe), temp)
+  const pending = launcher.launch(draft)
+  await wait(0)
+  assert.equal(spawns.length, 2)
+  assert.equal(spawns[0].bin, exe)
+  assert.deepEqual(spawns[0].args, ['-n', draft])
+  let done
+  watcher.stdout.emit('data', 'BOUND\r\n')
+  const { closed } = await pending
+  void closed.then(value => { done = value })
+  await wait(0)
+  assert.equal(done, undefined)
+  watcher.emit('close', 0)
+  assert.equal(await closed, true)
+})
+
 test('launch uses only verified flags and the session cwd; early exit is not a window receipt', async t => {
-  const temp = await tempDir(t), draft = join(temp, '草稿.md')
+  const temp = await tempDir(t), exe = join(temp, 'cudatext.exe'), draft = join(temp, '草稿.md')
+  await writeFile(exe, 'stub')
   let call
   t.mock.method(childProcess, 'spawn', (exe,args,opts) => {
     call = {exe,args,opts}
@@ -158,37 +224,51 @@ test('launch uses only verified flags and the session cwd; early exit is not a w
   })
   syncBuiltinESMExports()
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
-  await assert.rejects(launchEditor('checked.exe', temp, draft), /窗口/)
+  const launcher = await preflight(createCudaTextAdapter(() => exe), temp)
+  await assert.rejects(launcher.launch(draft), /窗口/)
   assert.deepEqual(call.args,['-n','-nsl','-nss','-nh',draft]); assert.equal(call.opts.cwd,temp)
-  assert.deepEqual(await readdir(temp), [])
+  assert.deepEqual(await readdir(temp), ['cudatext.exe'])
 })
 
 test('failed window binding keeps the session reserved until the orphan exits, without locking input', async t => {
-  const temp = await tempDir(t), child = new childProcess.ChildProcess()
-  child.pid = 1234
-  t.mock.method(childProcess, 'spawn', () => child)
-  t.mock.method(childProcess, 'execFile', (_,args,opts,cb) => cb(new Error('timeout'),''))
-  syncBuiltinESMExports(); t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
-  const dispatch = createEditor({temp,workspace:()=>({cwd:temp}),check:()=> 'checked.exe'})
+  const temp = await tempDir(t), orphan = Promise.withResolvers()
+  let launches = 0
+  const dispatch = createEditor({ temp, workspace: () => ({ cwd: temp }), editor: () => ({
+    id: 'cudatext', name: 'CudaText',
+    async prepare() {
+      return { launch: async () => {
+        launches++
+        if (launches === 1) throw new EditorError('无法确认 CudaText 独立窗口；请检查权限。', orphan.promise)
+        return { closed: Promise.resolve(true) }
+      } }
+    },
+  }) })
   await assert.rejects(dispatch(input),/窗口/); assert.equal(await dispatch(status),null)
   await assert.rejects(dispatch({...input,id:randomUUID()}), /仍在运行/)
-  child.emit('close',0); await wait(0)
-  await assert.rejects(dispatch(input),/无法确认/)
+  orphan.resolve(false); await wait(0)
+  assert.equal((await dispatch({ ...input, id: randomUUID() })).state, 'editing')
+  assert.equal(launches, 2)
 })
 
 test('simultaneous open and status wait for one check, one draft and one receipt', async t => {
   const temp = await tempDir(t), gate = Promise.withResolvers(), started = Promise.withResolvers(), receipt = Promise.withResolvers()
   let checks = 0, launches = 0
-  const dispatch = createEditor({ temp, workspace: () => ({ cwd: temp, title: 'con' }), check: () => { checks++; return gate.promise },
-    launch: (exe, cwd, draft) => { launches++; started.resolve({ exe, cwd, draft }); return { closed: receipt.promise } } })
+  const dispatch = createEditor({ temp, workspace: () => ({ cwd: temp, title: 'con' }), editor: () => ({
+    id: 'cudatext', name: 'CudaText',
+    async prepare(cwd) {
+      checks++
+      await gate.promise
+      return { launch: draft => { launches++; started.resolve({ cwd, draft }); return { closed: receipt.promise } } }
+    },
+  }) })
   const first = dispatch(input), duplicate = dispatch(input), recovery = dispatch(status)
   await assert.rejects(dispatch({ ...input, revision: 4 }), /已有/)
   await assert.rejects(dispatch(ack), /尚未结束/)
   assert.deepEqual(await readdir(temp), [])
-  gate.resolve('checked.exe')
+  gate.resolve()
   for (const row of await Promise.all([first, duplicate, recovery])) assert.deepEqual(row, { sessionId: input.sessionId, id: input.id, revision: 3, base: input.base, state: 'editing' })
-  const { exe, cwd, draft } = await started.promise
-  assert.equal(exe, 'checked.exe'); assert.equal(cwd, temp); assert.equal(checks, 1); assert.equal(launches, 1)
+  const { cwd, draft } = await started.promise
+  assert.equal(cwd, temp); assert.equal(checks, 1); assert.equal(launches, 1)
   assert.equal(await readFile(draft, 'utf8'), '\uFEFF' + input.base)
   await writeFile(join(dirname(draft), 'unknown'), 'keep')
   await writeFile(draft, ''); receipt.resolve(true)
@@ -202,9 +282,9 @@ test('simultaneous open and status wait for one check, one draft and one receipt
 for (const normal of [true,false]) test(`retry failed reads, retain recovery file on ${normal ? 'final failure' : 'crash'}`, async t => {
   const temp = await tempDir(t), exit = Promise.withResolvers()
   let file
-  const dispatch = createEditor({ temp, workspace: () => ({ cwd: temp }), launch: async (_, draft) => {
+  const dispatch = createEditor({ temp, workspace: () => ({ cwd: temp }), editor: () => fakeAdapter(async (_, draft) => {
     file = draft; return { closed: exit.promise }
-  } })
+  }) })
   await dispatch(input)
   assert.match(basename(file), /^未命名_\d{6}_\d{6}\.md$/)
   await writeFile(file, 'AB'); assert.equal((await dispatch(status)).text,'AB')
@@ -223,7 +303,7 @@ test('failed preflight releases concurrent callers and permits a retry', async t
   let calls = 0
   const started = Promise.withResolvers()
   const dispatch = createEditor({ temp, workspace: () => ++calls === 1 ? gate.promise : { cwd: temp },
-    check: () => 'checked.exe', launch: async () => { started.resolve(); return { closed: Promise.resolve(true) } } })
+    editor: () => fakeAdapter(async () => { started.resolve(); return { closed: Promise.resolve(true) } }) })
   const requests = [dispatch(input), dispatch(input)].map(p => assert.rejects(p, e => /重新打开/.test(e.message) && !e.message.includes('private')))
   const recovery = dispatch(status)
   gate.reject(new Error('private workspace details'))
@@ -251,7 +331,11 @@ test('host reads the session directory through a disposed observation instead of
     connection: { allowsRemoteAuthorities: false, fetch: { register(spec) { route = spec } } },
     webServer: { getOrigin: () => 'http://127.0.0.1:1489' },
   }
-  apply(ctx, {})
+  apply(ctx, {
+    editor: { get: () => 'cudatext' },
+    cudatextExecutable: { get: () => undefined },
+    sublimeExecutable: { get: () => undefined },
+  })
   const origin = 'http://127.0.0.1:1489'
   const reply = await route.fetch(new Request('http://dsh.internal/api/external-editor', {
     method: 'POST',
@@ -264,4 +348,46 @@ test('host reads the session directory through a disposed observation instead of
   assert.match(data.error, /外部编辑只支持 Windows|请确认原会话的工作目录存在且可访问/)
   assert.equal(observed, 1)
   assert.equal(disposed, 1)
+})
+
+function hostRoute(config, cwd) {
+  let route
+  const ctx = {
+    sessionQuery: {
+      async observeSession() {
+        return {
+          projections: { values: { workingDirectory: cwd, title: '项目/计划' } },
+          [Symbol.dispose]() {},
+        }
+      },
+    },
+    workingDirectory: { defaultDirectory: cwd },
+    connection: { allowsRemoteAuthorities: false, fetch: { register(spec) { route = spec } } },
+    webServer: { getOrigin: () => 'http://127.0.0.1:1489' },
+  }
+  apply(ctx, config)
+  return async body => {
+    const reply = await route.fetch(new Request('http://dsh.internal/api/external-editor', {
+      method: 'POST',
+      headers: { origin: 'http://127.0.0.1:1489', host: '127.0.0.1:1489', 'x-dsh-external-editor': '1', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }))
+    return { status: reply.status, data: await reply.json() }
+  }
+}
+
+test('editor selection defaults to CudaText, honors Sublime Text, and rejects unknown editors', async t => {
+  if (process.platform !== 'win32') return
+  const temp = await tempDir(t), missing = join(temp, 'missing.exe')
+  const open = { ...input, id: randomUUID(), sessionId: 'test', base: '', revision: 0 }
+  const cuda = await hostRoute(Config({ cudatextExecutable: missing }), temp)(open)
+  assert.equal(cuda.status, 400); assert.match(cuda.data.error, /CudaText/)
+  const sublime = await hostRoute(Config({ editor: 'sublime', sublimeExecutable: missing }), temp)({ ...open, id: randomUUID() })
+  assert.equal(sublime.status, 400); assert.match(sublime.data.error, /Sublime Text/)
+  const unknown = await hostRoute(Config({ editor: 'weird' }), temp)({ ...open, id: randomUUID() })
+  assert.equal(unknown.status, 400); assert.match(unknown.data.error, /不支持的外部编辑器：weird/)
+  const parsed = Config({ executable: join(temp, 'old.exe') })
+  assert.equal(parsed.editor.get(), 'cudatext')
+  assert.equal(parsed.cudatextExecutable.get(), undefined)
+  assert.equal(parsed.sublimeExecutable.get(), undefined)
 })

@@ -1,19 +1,14 @@
-import { execFile, spawn } from 'node:child_process'
 import { setTimeout as wait } from 'node:timers/promises'
 import type { BigIntStats } from 'node:fs'
-import { access, constants, lstat, mkdtemp, open, realpath, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdtemp, open, realpath, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { EditorReceipt } from './protocol.js'
+import { EditorError, bad, localDrive, type EditorAdapter, type EditorLauncher } from './editors.js'
 
 const LIMIT = 1024 * 1024
 const uuid = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i
-class EditorError extends Error {
-  constructor(message: string, readonly unbound?: Promise<boolean>) { super(message) }
-}
-function bad(message: string): never { throw new EditorError(message) }
-const localDrive = (path: unknown): path is string => typeof path === 'string' && /^[A-Za-z]:[\\/]/.test(path)
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const validSessionId = (id: unknown): id is SessionId => typeof id === 'string' && /^[\w.:-]{1,160}$/.test(id)
 
@@ -51,130 +46,11 @@ async function savedDraft(path: string) {
   return { info, text }
 }
 
-function editorEnv() {
-  return Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(systemroot|windir|comspec|temp|tmp|userprofile|homedrive|homepath|appdata|localappdata|programfiles(?:\(x86\))?|commonprogramfiles|path|username|lang)$/i.test(k)))
-}
-
-// Static scripts only. Never interpolate a user path or conversation title into PowerShell.
-function powershell(script: string, fields: Record<string, string> = {}) {
-  const system = join(process.env.SystemRoot || 'C:\\Windows', 'System32')
-  return new Promise<string | null>(resolve => {
-    execFile(join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile','-NonInteractive','-Command', script],
-      { cwd: system, windowsHide: true, timeout: 15000, env: { ...editorEnv(), ...fields } },
-      (error, stdout) => resolve(error ? null : stdout.trim()))
-  })
-}
-const probe = (script: string, fields: Record<string,string>) => powershell(script, fields).then(out => out === 'OK')
-
-export interface EditorConfig { executable?: string }
-
-// 静态脚本：从安装器写入的注册表项里收集 cudatext.exe 候选路径，每行一个。
-const REGISTRY_SCRIPT = String.raw`
-$out = New-Object System.Collections.Generic.List[string]
-foreach ($k in @(
-  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\cudatext.exe',
-  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\cudatext.exe',
-  'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\cudatext.exe'
-)) {
-  try {
-    $v = (Get-ItemProperty -LiteralPath $k -ErrorAction Stop).'(default)'
-    if ($v) { $out.Add(([string]$v).Trim('"')) }
-  } catch {}
-}
-Get-ItemProperty -Path @(
-  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-  'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
-) -ErrorAction SilentlyContinue | Where-Object {
-  $_.DisplayName -match 'CudaText' -or $_.InstallLocation -match 'cudatext' -or $_.DisplayIcon -match 'cudatext'
-} | ForEach-Object {
-  if ($_.InstallLocation) { $out.Add((Join-Path $_.InstallLocation 'cudatext.exe')) }
-  if ($_.DisplayIcon) { $out.Add((($_.DisplayIcon -replace ',\s*-?\d+\s*$', '') -replace '^"|"$', '')) }
-}
-$out | Select-Object -Unique
-`
-
-async function editorCandidates() {
-  const list: string[] = []
-  const registered = await powershell(REGISTRY_SCRIPT)
-  if (registered) list.push(...registered.split(/\r?\n/).map(line => line.trim().replace(/^"|"$/g, '')))
-  for (const dir of (process.env.PATH || '').split(';')) if (dir.trim()) list.push(join(dir.trim().replace(/^"|"$/g, ''), 'cudatext.exe'))
-  for (const base of [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Programs'), process.env.USERPROFILE && join(process.env.USERPROFILE, 'Programs')]) {
-    if (base) list.push(join(base, 'cudatext', 'cudatext.exe'))
-  }
-  const seen = new Set<string>()
-  return list.filter(exe => {
-    const key = exe.toLowerCase()
-    if (!exe || seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-}
-
-const usableExe = async (exe: string) => localDrive(exe) && /^cudatext\.exe$/i.test(basename(exe))
-  && (await stat(exe).catch(() => null))?.isFile() === true
-  && await access(exe, constants.R_OK).then(() => true, () => false)
-
-let foundExe: string | undefined
-let finding: Promise<string> | undefined
-
-async function detectExe() {
-  for (const exe of await editorCandidates()) {
-    if (await usableExe(exe)) return exe
-  }
-  bad('未找到可用的 CudaText 程序文件；请安装 CudaText，或将它的安装目录加入 PATH，或在插件 executable 中填写绝对路径。')
-}
-
-function detectOnce(): Promise<string> {
-  finding ??= detectExe().then(exe => {
-    foundExe = exe
-    return exe
-  }).finally(() => { finding = undefined })
-  return finding
-}
-
-async function autoDetectExe(): Promise<string> {
-  while (foundExe) {
-    const cached = foundExe
-    if (await usableExe(cached)) return cached
-    if (foundExe === cached) foundExe = undefined
-  }
-  return detectOnce()
-}
-
-export async function preflight(config: EditorConfig, cwd: unknown, platform = process.platform) {
+export async function preflight(adapter: EditorAdapter, cwd: unknown, platform = process.platform): Promise<EditorLauncher> {
   if (platform !== 'win32') bad('外部编辑只支持 Windows；请在本机 Windows 上打开此对话。')
   if (!localDrive(cwd)) bad('请将原会话的工作目录切换到本机盘符下的绝对路径。')
   if (!(await stat(cwd).catch(() => null))?.isDirectory()) bad('请确认原会话的工作目录存在且可访问，或切换到可用目录。')
-  if (config.executable) {
-    const exe = config.executable
-    if (!localDrive(exe) || !/\.exe$/i.test(exe)) bad('请将插件 executable 设为本机 CudaText .exe 的绝对路径，不要填写命令行。')
-    if (!(await stat(exe).catch(() => null))?.isFile()) bad('未找到可用的 CudaText 程序文件；请安装 CudaText 或修正插件 executable。')
-    await access(exe, constants.R_OK).catch(() => bad('无法读取 CudaText 程序；请检查 executable 的文件权限。'))
-    if (!/^cudatext\.exe$/i.test(basename(exe))) bad('请将插件 executable 指向 cudatext.exe。')
-    return exe
-  }
-  return autoDetectExe()
-}
-
-export async function launchEditor(exe: string, cwd: string, draft: string) {
-  const child = spawn(exe, ['-n', '-nsl', '-nss', '-nh', draft], { cwd, env: editorEnv(), shell: false, stdio: 'ignore' })
-  const closed = new Promise<boolean>(resolve => {
-    child.once('error', () => resolve(false))
-    child.once('close', code => resolve(code === 0))
-  })
-  // The verified -n binary owns its own window. A launcher exiting before binding is not a close receipt.
-  if (!child.pid || !await probe(`
-    $p = Get-Process -Id ([int]$env:EDITOR_PID) -ErrorAction Stop
-    while (!$p.HasExited) {
-      $p.Refresh()
-      if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle.Contains($env:EDITOR_DRAFT)) { 'OK'; break }
-      Start-Sleep -Milliseconds 60
-    }
-  `, { EDITOR_PID: String(child.pid), EDITOR_DRAFT: basename(draft) })) {
-    throw new EditorError(`无法确认 CudaText 独立窗口；请检查权限，关闭本轮残留窗口后再试。草稿位于系统临时目录的 ${basename(dirname(draft))}。`, closed)
-  }
-  return { closed }
+  return adapter.prepare(cwd)
 }
 
 export async function editorRoute(request: Request, bindOrigin: string, remoteEnabled: boolean, dispatch: (input: unknown) => unknown) {
@@ -192,11 +68,12 @@ export async function editorRoute(request: Request, bindOrigin: string, remoteEn
 }
 
 interface Workspace { cwd: string; title?: string }
-type Launch = (cwd: string, draft: string) => Promise<{ closed: Promise<boolean> }>
-type EditorOptions = { workspace(id: SessionId): Promise<Workspace> | Workspace; temp?: string } & (
-  | { check?: undefined; launch: Launch }
-  | { check(cwd: string): Promise<string> | string; launch?: (exe: string, ...args: Parameters<Launch>) => ReturnType<Launch> }
-)
+type EditorOptions = {
+  workspace(id: SessionId): Promise<Workspace> | Workspace
+  temp?: string
+  /** 选择本轮外部编辑使用的编辑器适配器；阶段二可在这里叠加会话级覆盖。 */
+  editor(sessionId: SessionId): EditorAdapter
+}
 interface Row {
   view: EditorReceipt; draft?: string; owned?: BigIntStats; pending?: Promise<EditorReceipt>
   reading?: Promise<void>; closing?: boolean
@@ -247,7 +124,7 @@ export function createEditor(options: EditorOptions) {
         } catch { /* Keep the file for recovery after the last attempt. */ }
       }
     }
-    const reason = normal ? '关窗后仍无法读取 UTF-8 草稿。' : 'CudaText 异常退出，已保留当前输入内容。'
+    const reason = normal ? '关窗后仍无法读取 UTF-8 草稿。' : '外部编辑器异常退出，已保留当前输入内容。'
     row.view = { ...origin, state: 'error', error: `${reason} 可在系统临时目录的 ${basename(dirname(draft))} 中恢复草稿。` }
   }
   return async function dispatch(input: unknown): Promise<EditorReceipt | null> {
@@ -276,7 +153,7 @@ export function createEditor(options: EditorOptions) {
       if (row.view.id === id && row.view.base === base && row.view.revision === revision) return row.pending ?? row.view
       bad('此对话已有一个外部编辑请求。')
     }
-    if (unbound.has(sessionId)) bad('上次启动的 CudaText 仍在运行，请先关闭该草稿窗口。')
+    if (unbound.has(sessionId)) bad('上次启动的外部编辑器仍在运行，请先关闭该草稿窗口。')
     if (rows.size + unbound.size >= 32) bad('已有 32 个未完成的外部编辑请求，请先返回原会话处理结果。')
     const next: Row = { view: { sessionId, id, base, revision, state: 'editing' } }
     rows.set(sessionId, next) // Reserve before the first await: a double-click cannot open two windows.
@@ -284,18 +161,13 @@ export function createEditor(options: EditorOptions) {
       try {
         const info = await workspace(sessionId)
         if (!info?.cwd || !isAbsolute(info.cwd)) bad('原会话的工作目录不可用，请切换到本机盘符下的绝对路径。')
-        let launch: Launch
-        if (options.check) {
-          const exe = await options.check(info.cwd)
-          const start = options.launch ?? launchEditor
-          launch = (cwd, draft) => start(exe, cwd, draft)
-        } else launch = options.launch
+        const launcher = await preflight(options.editor(sessionId), info.cwd)
         const dir = await mkdtemp(join(await realpath(temp), 'dsh-editor-'))
         const draft = join(dir, filename(info.title))
         await writeFile(draft, '\uFEFF' + base, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
         next.draft = draft
         next.owned = await privateFile(draft)
-        const { closed } = await launch(info.cwd, draft)
+        const { closed } = await launcher.launch(draft)
         void closed.then(normal => finish(next, draft, normal), () => finish(next, draft, false))
         return next.view
       } catch (err) {

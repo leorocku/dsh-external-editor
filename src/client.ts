@@ -11,6 +11,16 @@
     useStore?: import('@deepseek-ai/dsh-client-store').SnapshotSelectorHook<Store>
   }
   type Actions = ButtonProps['inputActions']
+  type ConfigOp = { op: 'set' | 'unset'; path: string[]; value?: string }
+  interface ConfigSnapshot {
+    status: string; value?: Record<string, unknown>; revision?: number; writable: boolean
+  }
+  interface ConfigForm {
+    getSnapshot(): ConfigSnapshot
+    subscribe(listener: () => void): () => void
+    mutate(ops: readonly ConfigOp[], revision?: number): Promise<boolean>
+  }
+  interface ConfigPageProps { view?: 'summary' | 'page' }
   interface Row {
     s: string; listeners: Set<() => void>; version: number; row: Receipt | null
     busy?: boolean; note?: string; tried?: boolean; confirmed?: boolean; timer?: ReturnType<typeof setInterval>
@@ -42,7 +52,7 @@
     if (data !== null && !receipt(data, sessionId)) blocked(`外部编辑器返回了无效回执。${reconnect}`)
     return data
   }
-  return { inject: ['slots', 'shortcuts', 'sessions', 'uiSession'], apply(ctx: Context) {
+  return { inject: ['slots', 'shortcuts', 'sessions', 'uiSession', 'configForms'], apply(ctx: Context) {
     const rows = new Map<string, Row>(), mounts = new Set<Mount>()
     let closed = false
     function get(s: string): Row {
@@ -225,10 +235,85 @@
           (error || (ready && r.confirmed)) && b(r.confirmed ? '重试确认' : '知道了，保留当前输入内容', () => ack(r)),
           r.note && b('关闭提示', () => { r.note = ''; emit(r) })))
     }
+    const editorChoices = [{ id: 'cudatext', name: 'CudaText' }, { id: 'sublime', name: 'Sublime Text' }] as const
+    const configCtx = ctx as unknown as {
+      configForms: {
+        get(id: string): ConfigForm
+        whileServed(namespaces: readonly string[], register: (served: ReadonlySet<string>) => () => void): () => void
+      }
+      slots: {
+        inject(name: string, callback: () => () => void): () => void
+        register(options: { name: string; key: string }, component: (props: ConfigPageProps) => unknown): () => void
+      }
+    }
+    const configForm = configCtx.configForms.get('dsh-external-editor')
+    function ConfigPage(props: ConfigPageProps) {
+      const snapshot = R.useSyncExternalStore(
+        R.useCallback((listener: () => void) => configForm.subscribe(listener), []),
+        () => configForm.getSnapshot(),
+      )
+      const values: Record<string, unknown> = record(snapshot.value) ? snapshot.value : {}
+      const fromSnapshot = {
+        editor: typeof values.editor === 'string' && values.editor ? values.editor : 'cudatext',
+        cudatextExecutable: typeof values.cudatextExecutable === 'string' ? values.cudatextExecutable : '',
+        sublimeExecutable: typeof values.sublimeExecutable === 'string' ? values.sublimeExecutable : '',
+      }
+      const [draft, setDraft] = R.useState(fromSnapshot)
+      const [saving, setSaving] = R.useState(false)
+      const [note, setNote] = R.useState('')
+      R.useEffect(() => { setDraft(fromSnapshot) }, [snapshot.revision])
+      if (props.view === 'summary') return h('span', null, '默认外部编辑器与程序路径')
+      if (snapshot.status === 'loading') return h('div', { role: 'status' }, '正在读取插件配置…')
+      if (snapshot.status === 'unavailable') return h('div', { role: 'status' }, '当前环境无法读取插件配置。')
+      const disabled = !snapshot.writable || saving
+      async function save() {
+        if (saving) return
+        setSaving(true); setNote('')
+        try {
+          const ops: ConfigOp[] = [{ op: 'set', path: ['editor'], value: draft.editor }]
+          for (const key of ['cudatextExecutable', 'sublimeExecutable'] as const) {
+            ops.push(draft[key] ? { op: 'set', path: [key], value: draft[key] } : { op: 'unset', path: [key] })
+          }
+          const accepted = await configForm.mutate(ops, snapshot.revision)
+          setNote(accepted ? '已保存。' : '保存被拒绝，请刷新后重试。')
+        } catch {
+          setNote('保存失败，请稍后重试。')
+        } finally { setSaving(false) }
+      }
+      const input = (value: string, onChange: (value: string) => void, placeholder: string, key: string) =>
+        h('input', { key, type: 'text', value, placeholder, disabled, spellCheck: false,
+          onChange: (event: { target: { value: string } }) => onChange(event.target.value),
+          style: { width: '100%', padding: '6px 8px', boxSizing: 'border-box' } })
+      return h('form', {
+        'data-external-editor-config': '',
+        onSubmit: (event: { preventDefault(): void }) => { event.preventDefault(); void save() },
+        style: { display: 'flex', flexDirection: 'column', gap: 14, maxWidth: 640 },
+      },
+        h('label', null, h('div', { style: { marginBottom: 6 } }, '默认外部编辑器'),
+          h('select', {
+            value: draft.editor, disabled,
+            onChange: (event: { target: { value: string } }) => setDraft({ ...draft, editor: event.target.value }),
+            style: { width: '100%', padding: '6px 8px', boxSizing: 'border-box' },
+          }, editorChoices.map(choice => h('option', { key: choice.id, value: choice.id }, choice.name)))),
+        h('label', null, h('div', { style: { marginBottom: 6 } }, 'CudaText 路径（可选）'),
+          input(draft.cudatextExecutable, value => setDraft({ ...draft, cudatextExecutable: value }), '例：C:\\Program Files\\CudaText\\cudatext.exe', 'cudatext'),
+          h('div', { style: { fontSize: 12, opacity: 0.75, marginTop: 4 } }, '留空时自动查找 cudatext.exe。')),
+        h('label', null, h('div', { style: { marginBottom: 6 } }, 'Sublime Text 路径（可选）'),
+          input(draft.sublimeExecutable, value => setDraft({ ...draft, sublimeExecutable: value }), '例：C:\\Program Files\\Sublime Text\\sublime_text.exe', 'sublime'),
+          h('div', { style: { fontSize: 12, opacity: 0.75, marginTop: 4 } }, '留空时自动查找 sublime_text.exe。')),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
+          h('button', { type: 'submit', disabled }, saving ? '保存中…' : '保存'),
+          h('button', { type: 'button', disabled: saving, onClick: () => { setDraft(fromSnapshot); setNote('') } }, '重置'),
+          note && h('span', { role: 'status' }, note)))
+    }
     ctx.slots.inject('conversation.input.right', () => {
       const store = ctx.slots.entries('conversation.session').find(e => e.store && 'spec' in e.store && e.store.spec?.persist === 'dsh.conversation')?.store
       return ctx.slots.register({ name: 'conversation.input.right', id: key, ...(store ? { store } : {}) }, Button)
     })
+    ctx.effect(() => configCtx.configForms.whileServed(['dsh-external-editor'], () =>
+      configCtx.slots.inject('plugins.row.config', () => configCtx.slots.register({
+        name: 'plugins.row.config', key: 'dsh-external-editor#dsh-external-editor',
+      }, ConfigPage))))
     ctx.effect(() => ctx.shortcuts.register({ id: 'externalEditor.open' as import('@deepseek-ai/dsh-client-shortcuts/client').ShortcutCommandId, label: () => '外部编辑草稿', aliases: [], defaults: { 'desktop:windows': { code: 'KeyG', modifiers: ['primary'] } }, regions: ['editable'], modals: [],
       resolve({ target, modal }) {
         const field = target?.closest<HTMLElement>(input)

@@ -15,6 +15,7 @@ __pycache__/
 # TypeScript 构建产物；路径由插件加载器和验收脚本使用
 /index.js
 /editor.js
+/editors.js
 /client.js
 
 # 插件安装包，以及已撤回的独立 CudaText 桥接插件

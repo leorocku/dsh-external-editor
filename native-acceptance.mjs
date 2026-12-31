@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
-import { createEditor, preflight } from './editor.js'
+import { createEditor } from './editor.js'
+import { createCudaTextAdapter } from './editors.js'
 
 const cases = {
   clean: [], unsaved: [], saved: ['AB'], continuous: ['AB', 'ABC', ''],
@@ -12,7 +13,7 @@ assert.ok(Object.hasOwn(cases, name), 'Choose clean, unsaved, saved or continuou
 const sessionId = randomUUID(), id = randomUUID()
 const dispatch = createEditor({
   workspace: () => ({ cwd: process.cwd(), title: `Gate-${name}` }),
-  check: cwd => preflight({ executable: process.argv[3] }, cwd),
+  editor: () => createCudaTextAdapter(() => process.argv[3]),
 })
 const steps = cases[name]
 console.log(`只操作 Gate-${name} 专窗。`, {
